@@ -1,0 +1,339 @@
+"""Local system telemetry for the System Monitor module.
+
+Everything is sampled on demand from psutil and kept in memory. Nothing is
+sent anywhere: this is the local-first half of the module.
+"""
+
+import os
+import platform
+import socket
+import threading
+import time
+from collections import deque
+from datetime import datetime
+
+import psutil
+
+HISTORY_LENGTH = 60
+
+CPU_WARN = float(os.getenv("MONITOR_CPU_WARN", "85"))
+CPU_CRIT = float(os.getenv("MONITOR_CPU_CRIT", "95"))
+MEM_WARN = float(os.getenv("MONITOR_MEM_WARN", "80"))
+MEM_CRIT = float(os.getenv("MONITOR_MEM_CRIT", "92"))
+DISK_WARN = float(os.getenv("MONITOR_DISK_WARN", "80"))
+DISK_CRIT = float(os.getenv("MONITOR_DISK_CRIT", "92"))
+
+_history: deque[dict] = deque(maxlen=HISTORY_LENGTH)
+_lock = threading.Lock()
+
+_last_net = None
+_last_disk_io = None
+_last_sample_at = None
+_last_cpu_times = None
+_last_cpu_times_percpu = None
+_proc_prev: dict[int, tuple[float, float]] = {}
+_prev_pruned_at = 0.0
+
+
+def _mb(value: float) -> float:
+    return round(value / (1024 * 1024), 1)
+
+
+def _cpu_usage(current, previous) -> float:
+    """Busy share of total CPU time between two cpu_times samples.
+
+    psutil.cpu_percent() keeps its baseline per thread, which breaks under
+    FastAPI's thread pool, so the delta is tracked here instead.
+    """
+    if previous is None:
+        return 0.0
+
+    total = sum(current) - sum(previous)
+    idle = current.idle - previous.idle
+
+    if total <= 0:
+        return 0.0
+
+    return max(0.0, min(100.0, (total - idle) / total * 100.0))
+
+
+def _rates(current, previous, elapsed, keys) -> dict:
+    if previous is None or not elapsed:
+        return {key: 0.0 for key in keys}
+
+    result = {}
+
+    for key in keys:
+        delta = getattr(current, key) - getattr(previous, key)
+        result[key] = round(max(0.0, delta / elapsed), 1)
+
+    return result
+
+
+def _prime() -> None:
+    """Give the first sample a short measurement window."""
+    global _last_cpu_times, _last_cpu_times_percpu
+
+    if _last_cpu_times is not None:
+        return
+
+    _last_cpu_times = psutil.cpu_times()
+    _last_cpu_times_percpu = psutil.cpu_times(percpu=True)
+    time.sleep(0.15)
+
+
+def _processes(now: float) -> list[dict]:
+    global _prev_pruned_at
+
+    rows = []
+
+    for proc in psutil.process_iter(
+        ["pid", "name", "status", "memory_info", "memory_percent"]
+    ):
+        try:
+            info = proc.info
+
+            # Idle process reports summed idle time and is pure noise.
+            if proc.pid == 0 or info.get("name") == "System Idle Process":
+                continue
+
+            times = proc.cpu_times()
+            total_time = times.user + times.system
+            previous = _proc_prev.get(proc.pid)
+
+            cpu = 0.0
+
+            if previous is not None:
+                elapsed = now - previous[1]
+
+                if elapsed > 0:
+                    cpu = max(
+                        0.0, (total_time - previous[0]) / elapsed * 100.0
+                    )
+
+            _proc_prev[proc.pid] = (total_time, now)
+
+            memory = info.get("memory_info")
+
+            rows.append({
+                "pid": proc.pid,
+                "name": info.get("name") or "unknown",
+                "status": info.get("status") or "",
+                "cpu": round(cpu, 1),
+                "memory_mb": _mb(memory.rss) if memory else 0.0,
+                "memory_percent": round(
+                    info.get("memory_percent") or 0.0, 1
+                ),
+            })
+
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    if now - _prev_pruned_at > 30:
+        alive = {proc.pid for proc in psutil.process_iter(["pid"])}
+
+        for pid in list(_proc_prev):
+            if pid not in alive:
+                _proc_prev.pop(pid, None)
+
+        _prev_pruned_at = now
+
+    rows.sort(key=lambda item: (item["cpu"], item["memory_mb"]), reverse=True)
+    return rows[:8]
+
+
+def _disks() -> list[dict]:
+    items = []
+
+    for partition in psutil.disk_partitions(all=False):
+        try:
+            usage = psutil.disk_usage(partition.mountpoint)
+        except (PermissionError, OSError):
+            continue
+
+        items.append({
+            "device": partition.device,
+            "mountpoint": partition.mountpoint,
+            "fstype": partition.fstype,
+            "total": usage.total,
+            "used": usage.used,
+            "free": usage.free,
+            "percent": usage.percent,
+        })
+
+    return items
+
+
+def _alerts(cpu: float, memory, disks: list[dict]) -> list[dict]:
+    alerts = []
+
+    if cpu >= CPU_CRIT:
+        alerts.append({
+            "level": "critical",
+            "title": "CPU critically high",
+            "detail": f"{cpu:.0f}% sustained usage.",
+        })
+    elif cpu >= CPU_WARN:
+        alerts.append({
+            "level": "warning",
+            "title": "CPU usage high",
+            "detail": f"{cpu:.0f}% usage.",
+        })
+
+    if memory.percent >= MEM_CRIT:
+        alerts.append({
+            "level": "critical",
+            "title": "Memory critically high",
+            "detail": f"{memory.percent:.0f}% of RAM in use.",
+        })
+    elif memory.percent >= MEM_WARN:
+        alerts.append({
+            "level": "warning",
+            "title": "Memory usage high",
+            "detail": f"{memory.percent:.0f}% of RAM in use.",
+        })
+
+    for disk in disks:
+        if disk["percent"] >= DISK_CRIT:
+            alerts.append({
+                "level": "critical",
+                "title": f"Disk {disk['device']} almost full",
+                "detail": f"{disk['percent']:.0f}% used, "
+                          f"{_mb(disk['free'])} MB free.",
+            })
+        elif disk["percent"] >= DISK_WARN:
+            alerts.append({
+                "level": "warning",
+                "title": f"Disk {disk['device']} filling up",
+                "detail": f"{disk['percent']:.0f}% used.",
+            })
+
+    return alerts
+
+
+def snapshot() -> dict:
+    global _last_net, _last_disk_io, _last_sample_at
+    global _last_cpu_times, _last_cpu_times_percpu
+
+    with _lock:
+        _prime()
+
+        now_mono = time.monotonic()
+        now = time.time()
+
+        elapsed = (
+            now_mono - _last_sample_at
+            if _last_sample_at is not None else 0.0
+        )
+
+        cpu_times = psutil.cpu_times()
+        cpu_times_percpu = psutil.cpu_times(percpu=True)
+
+        cpu_percent = _cpu_usage(cpu_times, _last_cpu_times)
+        per_core = [
+            _cpu_usage(current, previous)
+            for current, previous in zip(
+                cpu_times_percpu, _last_cpu_times_percpu or []
+            )
+        ]
+
+        if not per_core:
+            per_core = [0.0] * len(cpu_times_percpu)
+
+        _last_cpu_times = cpu_times
+        _last_cpu_times_percpu = cpu_times_percpu
+
+        frequency = psutil.cpu_freq()
+        memory = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+
+        net = psutil.net_io_counters()
+        disk_io = psutil.disk_io_counters()
+
+        net_rates = _rates(
+            net, _last_net, elapsed, ("bytes_sent", "bytes_recv")
+        )
+        disk_rates = _rates(
+            disk_io, _last_disk_io, elapsed, ("read_bytes", "write_bytes")
+        )
+
+        _last_net = net
+        _last_disk_io = disk_io
+        _last_sample_at = now_mono
+
+        disks = _disks()
+        alerts = _alerts(cpu_percent, memory, disks)
+        processes = _processes(now_mono)
+
+        try:
+            load = [round(value, 2) for value in psutil.getloadavg()]
+        except (AttributeError, OSError):
+            load = [0.0, 0.0, 0.0]
+
+        boot_time = psutil.boot_time()
+        uptime = max(0, int(now - boot_time))
+
+        sample = {
+            "time": datetime.fromtimestamp(now).strftime("%H:%M:%S"),
+            "cpu": round(cpu_percent, 1),
+            "memory": round(memory.percent, 1),
+            "net_recv": round(net_rates["bytes_recv"] / 1024, 1),
+            "net_sent": round(net_rates["bytes_sent"] / 1024, 1),
+        }
+        _history.append(sample)
+
+        level = "healthy"
+
+        if any(item["level"] == "critical" for item in alerts):
+            level = "critical"
+        elif alerts:
+            level = "warning"
+
+        return {
+            "hostname": socket.gethostname(),
+            "platform": f"{platform.system()} {platform.release()}",
+            "uptime": uptime,
+            "boot_time": boot_time,
+            "health": {
+                "status": level,
+                "alerts": alerts,
+            },
+            "cpu": {
+                "percent": round(cpu_percent, 1),
+                "per_core": [round(value, 1) for value in per_core],
+                "physical": psutil.cpu_count(logical=False),
+                "logical": psutil.cpu_count(logical=True),
+                "frequency_mhz": (
+                    round(frequency.current) if frequency else None
+                ),
+                "load": load,
+            },
+            "memory": {
+                "total": memory.total,
+                "used": memory.used,
+                "available": memory.available,
+                "percent": round(memory.percent, 1),
+                "swap_total": swap.total,
+                "swap_used": swap.used,
+                "swap_percent": round(swap.percent, 1),
+            },
+            "disks": disks,
+            "disk_io": {
+                "read_bytes": disk_io.read_bytes if disk_io else 0,
+                "write_bytes": disk_io.write_bytes if disk_io else 0,
+                "read_per_sec": disk_rates["read_bytes"],
+                "write_per_sec": disk_rates["write_bytes"],
+            },
+            "network": {
+                "bytes_sent": net.bytes_sent,
+                "bytes_recv": net.bytes_recv,
+                "sent_per_sec": net_rates["bytes_sent"],
+                "recv_per_sec": net_rates["bytes_recv"],
+            },
+            "processes": processes,
+        }
+
+
+def history() -> list[dict]:
+    with _lock:
+        return list(_history)

@@ -1,0 +1,1364 @@
+import asyncio
+import logging
+import os
+import sqlite3
+import tempfile
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Literal
+
+import httpx
+from dotenv import load_dotenv
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.middleware.cors import CORSMiddleware
+from openai import AsyncOpenAI
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
+
+from . import automations, db, marketdata, monitor, notifications, oui, qa, security, trading
+
+load_dotenv()
+
+logger = logging.getLogger("nexus")
+
+APP_NAME = os.getenv("APP_NAME", "NEXUS")
+APP_VERSION = "0.10.1"
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_BASE_URL = os.getenv(
+    "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
+).rstrip("/")
+OLLAMA_BASE_URL = os.getenv(
+    "OLLAMA_BASE_URL", "http://localhost:11434"
+).rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
+
+HISTORY_LIMIT = int(os.getenv("JARVIS_HISTORY_LIMIT", "20"))
+
+AUTOMATIONS_ENABLED = os.getenv(
+    "AUTOMATIONS_ENABLED", "true"
+).strip().lower() not in {"0", "false", "no", "off"}
+AUTOMATION_TICK_SECONDS = float(
+    os.getenv("AUTOMATION_TICK_SECONDS", "15")
+)
+
+DEFAULT_SYSTEM_PROMPT = """\
+You are JARVIS, the central AI assistant inside NEXUS, a local-first personal \
+command center running on the user's Windows 11 machine.
+
+Be concise, accurate, and practical. Prefer short answers with concrete steps. \
+Explain technical terms when they matter, and ask a clarifying question instead \
+of guessing when a request is ambiguous.
+
+Current NEXUS status: six modules are active: JARVIS chat, Automation, \
+Cybersecurity Center, AI QA Scanner, Trading Intelligence, and System Monitor. \
+The System Monitor samples CPU, memory, disk, network throughput, and top \
+processes from the local machine. Automation runs allowlisted jobs (AI prompts, \
+system reports, security scans, QA scans, local backups, and trading digests) \
+every N minutes, on chosen weekdays at a set time, or once at a specific date \
+and time; every job must be explicitly authorized by the \
+user, and only the user can create or enable one through the UI. Cybersecurity \
+checks are read-only and QA scans are passive; both require the user's explicit \
+authorization. Trading defaults to a simulator, with paper and live modes gated. \
+You cannot scan networks, test websites, place trades, read files, run commands, \
+or create or change automations yourself. Never claim you performed an action; \
+if asked, say it requires the UI and describe what would be required.
+
+The user is in control of this system. Warn clearly before suggesting anything \
+destructive or irreversible, and never present a guess as a verified fact."""
+
+SYSTEM_PROMPT = os.getenv(
+    "JARVIS_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT
+).strip()
+
+_running_jobs: set[str] = set()
+_job_tasks: set[asyncio.Task] = set()
+
+
+def _format_monitor_report(snapshot: dict) -> str:
+    cpu = snapshot["cpu"]
+    memory = snapshot["memory"]
+    disks = ", ".join(
+        f"{disk['device']} {disk['percent']:.0f}%"
+        for disk in snapshot["disks"]
+    ) or "none"
+    alerts = "; ".join(
+        f"{alert['title']} ({alert['detail']})"
+        for alert in snapshot["health"]["alerts"]
+    ) or "none"
+    top = "; ".join(
+        f"{proc['name']} {proc['cpu']:.0f}%"
+        for proc in snapshot["processes"][:5]
+    ) or "none"
+    hours, remainder = divmod(snapshot["uptime"], 3600)
+    minutes = remainder // 60
+
+    return (
+        f"System report — {snapshot['hostname']} ({snapshot['platform']})\n"
+        f"Uptime: {hours}h {minutes}m\n"
+        f"CPU: {cpu['percent']:.1f}% | "
+        f"Memory: {memory['percent']:.1f}% "
+        f"({memory['used'] / 1024 ** 3:.1f} of "
+        f"{memory['total'] / 1024 ** 3:.1f} GB)\n"
+        f"Disks: {disks}\n"
+        f"Top processes: {top}\n"
+        f"Alerts: {alerts}"
+    )
+
+
+def _format_trading_digest(data: dict) -> str:
+    account = data.get("account") or {}
+    positions = data.get("positions") or []
+    kill = data.get("kill") or {}
+    auto = data.get("auto") or {}
+    mode = (data.get("mode") or "sim").upper()
+    lines = [f"Trading digest - {mode} mode"]
+
+    if data.get("error"):
+        lines.append(f"Broker error: {data['error']}")
+
+    if account:
+        lines.append(
+            f"Equity: ${float(account.get('equity') or 0):,.2f} | "
+            f"Day P&L: ${float(account.get('day_pnl') or 0):,.2f}"
+        )
+    else:
+        lines.append("Account: unavailable")
+
+    lines.append(f"Open positions: {len(positions)}")
+
+    for position in positions[:8]:
+        lines.append(
+            f"  {position.get('symbol', '?')} "
+            f"{position.get('qty', 0)} @ "
+            f"${float(position.get('avg_price') or 0):,.2f} "
+            f"(P&L ${float(position.get('unrealized_pl') or 0):,.2f})"
+        )
+
+    lines.append(f"Kill switch: {'ENGAGED' if kill.get('engaged') else 'clear'}")
+    lines.append(f"Auto-trader: {'ON' if auto.get('enabled') else 'off'}")
+    return "\n".join(lines)
+
+
+async def _provider_reply(
+    provider: str, messages: list[dict]
+) -> tuple[str, str]:
+    if provider == "openai":
+        if not OPENAI_API_KEY:
+            raise RuntimeError("OpenAI API key is missing.")
+
+        client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+        response = await client.responses.create(
+            model=OPENAI_MODEL, input=messages
+        )
+        return response.output_text or "", OPENAI_MODEL
+
+    if provider == "gemini":
+        if not GEMINI_API_KEY:
+            raise RuntimeError("Gemini API key is missing.")
+
+        client = AsyncOpenAI(
+            api_key=GEMINI_API_KEY,
+            base_url=f"{GEMINI_BASE_URL}/openai/",
+        )
+        response = await client.chat.completions.create(
+            model=GEMINI_MODEL,
+            messages=messages,
+        )
+        return response.choices[0].message.content or "", GEMINI_MODEL
+
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        response = await client.post(
+            f"{OLLAMA_BASE_URL}/api/chat",
+            json={
+                "model": OLLAMA_MODEL,
+                "messages": messages,
+                "stream": False,
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+
+    return payload.get("message", {}).get("content", ""), OLLAMA_MODEL
+
+
+async def _run_action(job: dict) -> str:
+    if job["action"] == "monitor_report":
+        snapshot = await asyncio.to_thread(monitor.snapshot)
+        return _format_monitor_report(snapshot)
+
+    if job["action"] == "chat":
+        prompt = (job.get("prompt") or "").strip()
+
+        if not prompt:
+            raise ValueError("This automation has no prompt.")
+
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+        reply, _ = await _provider_reply(job["provider"], messages)
+
+        if not reply.strip():
+            raise ValueError("The provider returned an empty response.")
+
+        return reply
+
+    if job["action"] == "security_scan":
+        result = await security.run_quick_scan()
+        return f"Security scan complete: {result['summary']}"
+
+    if job["action"] == "qa_scan":
+        target = (job.get("target") or "").strip()
+
+        if not target:
+            raise ValueError("This QA scan automation has no target URL.")
+
+        started = await qa.start_scan(
+            target, authorized=True, max_pages=10, check_external=True
+        )
+        return (
+            f"QA scan started for {started['url']} "
+            f"(scan {started['scan_id']}). Results appear in the QA Scanner "
+            "module, and a notification is sent when it finishes."
+        )
+
+    if job["action"] == "backup":
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        destination = (
+            db.BACKUP_DIR / f"nexus-{stamp}-{uuid.uuid4().hex[:6]}.db"
+        )
+        result = await asyncio.to_thread(db.backup_database, destination)
+        await asyncio.to_thread(db.prune_backups)
+        return (
+            f"Backup saved: {result['name']} "
+            f"({result['size'] / 1024:.1f} KB) in {db.BACKUP_DIR}"
+        )
+
+    if job["action"] == "trading_digest":
+        data = await trading.status()
+        return _format_trading_digest(data)
+
+    raise ValueError(f"Action '{job['action']}' is not permitted.")
+
+
+async def _execute_job(job: dict, trigger: str) -> dict | None:
+    run_id = await asyncio.to_thread(
+        automations.start_run, job["id"], trigger
+    )
+
+    try:
+        output = await _run_action(job)
+    except Exception as exc:
+        logger.warning(
+            "Automation '%s' failed: %s", job.get("name"), exc
+        )
+        await asyncio.to_thread(
+            automations.finish_run,
+            run_id,
+            "error",
+            None,
+            str(exc)[:2000],
+        )
+    else:
+        await asyncio.to_thread(
+            automations.finish_run,
+            run_id,
+            "success",
+            output[:8000],
+            None,
+        )
+
+    run = await asyncio.to_thread(automations.get_run, run_id)
+
+    if run and trigger == "schedule":
+        if run["status"] == "success":
+            summary = " ".join((run.get("output") or "Completed.").split())[:160]
+            await asyncio.to_thread(
+                notifications.notify,
+                f"Automation complete: {job['name']}",
+                summary,
+            )
+        elif run["status"] == "error":
+            detail = " ".join((run.get("error") or "Unknown error").split())[:160]
+            await asyncio.to_thread(
+                notifications.notify,
+                f"Automation failed: {job['name']}",
+                detail,
+            )
+
+    return run
+
+
+async def _run_scheduled(job: dict) -> None:
+    try:
+        await _execute_job(job, "schedule")
+    finally:
+        _running_jobs.discard(job["id"])
+
+
+async def _automation_worker() -> None:
+    while True:
+        try:
+            if AUTOMATIONS_ENABLED:
+                due = await asyncio.to_thread(
+                    automations.due_automations
+                )
+
+                for job in due:
+                    if job["id"] in _running_jobs:
+                        continue
+
+                    _running_jobs.add(job["id"])
+                    task = asyncio.create_task(_run_scheduled(job))
+                    _job_tasks.add(task)
+                    task.add_done_callback(_job_tasks.discard)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Automation scheduler iteration failed")
+
+        await asyncio.sleep(AUTOMATION_TICK_SECONDS)
+
+
+async def _trading_worker() -> None:
+    while True:
+        try:
+            await trading.auto_tick()
+            await trading.refresh_ledger()
+            await trading.maybe_daily_digest()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Trading tick failed")
+
+        await asyncio.sleep(60)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await asyncio.to_thread(db.init_db)
+    await asyncio.to_thread(automations.init_db)
+    await asyncio.to_thread(security.init_db)
+    await asyncio.to_thread(trading.init_db)
+    await asyncio.to_thread(qa.init_db)
+
+    # Refresh the public IEEE vendor registry in the background (monthly at most).
+    oui_task = asyncio.create_task(asyncio.to_thread(oui.refresh_registry))
+
+    worker = asyncio.create_task(_automation_worker())
+    trading_worker = asyncio.create_task(_trading_worker())
+
+    try:
+        yield
+    finally:
+        worker.cancel()
+        trading_worker.cancel()
+        oui_task.cancel()
+        trading.disable_auto("server stopping")
+
+        for scan_task in list(qa._tasks.values()):
+            scan_task.cancel()
+
+        for task in (worker, trading_worker):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
+app = FastAPI(
+    title=f"{APP_NAME} API",
+    version=APP_VERSION,
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------- local guard
+# NEXUS controls trading, scans and local data, so it only answers requests meant for it:
+# - Host must be a local name (blocks DNS-rebinding reads, e.g. downloading the database).
+# - State-changing requests must not come from another website (blocks CSRF, e.g. a page
+#   that quietly POSTs /api/trading/flatten). Requests without an Origin header (curl,
+#   scripts) are unaffected. Set NEXUS_ALLOWED_HOSTS=* to switch the guard off, or list
+#   extra hostnames (comma separated) if you open NEXUS by another name.
+ALLOWED_HOSTS = {
+    name.strip().lower()
+    for name in os.getenv("NEXUS_ALLOWED_HOSTS", "127.0.0.1,localhost,::1").split(",")
+    if name.strip()
+}
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _hostname(value: str | None) -> str | None:
+    if not value:
+        return None
+
+    try:
+        return urlsplit(value if "://" in value else f"//{value}").hostname
+    except ValueError:
+        return None
+
+
+@app.middleware("http")
+async def local_guard(request: Request, call_next):
+    if "*" not in ALLOWED_HOSTS:
+        host = _hostname(request.headers.get("host"))
+
+        if host is None or host.lower() not in ALLOWED_HOSTS:
+            return JSONResponse({"detail": "Host not allowed."}, status_code=403)
+
+        if request.method not in SAFE_METHODS:
+            origin = request.headers.get("origin")
+            site = request.headers.get("sec-fetch-site", "").lower()
+            origin_host = _hostname(origin) if origin and origin != "null" else None
+
+            if (origin and (origin_host is None or origin_host.lower() not in ALLOWED_HOSTS)) or site == "cross-site":
+                return JSONResponse({"detail": "Cross-site request blocked."}, status_code=403)
+
+    return await call_next(request)
+
+
+class ChatRequest(BaseModel):
+    provider: Literal["openai", "ollama", "gemini"] = "ollama"
+    message: str = Field(min_length=1, max_length=12000)
+    conversation_id: str | None = Field(default=None, max_length=64)
+
+
+class PortScanRequest(BaseModel):
+    target: str = Field(min_length=3, max_length=64)
+    authorized: bool = False
+
+
+class FindingUpdate(BaseModel):
+    status: Literal["open", "dismissed"]
+
+
+class DeviceUpdate(BaseModel):
+    trusted: bool | None = None
+    label: str | None = Field(default=None, max_length=60)
+
+
+class BackupRestore(BaseModel):
+    filename: str = Field(min_length=1, max_length=200)
+    confirm: str = Field(max_length=40)
+
+
+class OrderBody(BaseModel):
+    symbol: str = Field(min_length=1, max_length=24)
+    asset: Literal["stock", "option"] = "stock"
+    side: Literal["buy", "sell"]
+    intent: Literal["open", "close"] = "open"
+    qty: int = Field(gt=0, le=100000)
+    type: Literal["market", "limit"] = "market"
+    limit_price: float | None = Field(default=None, gt=0)
+    stop_loss: float | None = Field(default=None, gt=0)
+    take_profit: float | None = Field(default=None, gt=0)
+    confirm: str = Field(default="", max_length=40)
+
+
+class ModeBody(BaseModel):
+    mode: Literal["sim", "alpaca_paper", "alpaca_live"]
+    confirm: str = Field(default="", max_length=40)
+
+
+class TestConnectionBody(BaseModel):
+    mode: Literal["sim", "alpaca_paper", "alpaca_live"] = "alpaca_paper"
+
+
+class KillBody(BaseModel):
+    engaged: bool
+    confirm: str = Field(default="", max_length=40)
+
+
+class LimitsBody(BaseModel):
+    max_position_pct: float | None = None
+    risk_per_trade_pct: float | None = None
+    daily_loss_pct: float | None = None
+    max_open_positions: int | None = None
+    max_order_notional: float | None = None
+    max_orders_per_day: int | None = None
+    max_option_premium_pct: float | None = None
+    allow_short: bool | None = None
+    allow_options: bool | None = None
+
+
+class SizeBody(BaseModel):
+    symbol: str = Field(min_length=1, max_length=12)
+    side: Literal["buy", "sell"]
+    atr_mult: float = Field(default=2.0, ge=0.5, le=6.0)
+    reward_risk: float = Field(default=2.0, ge=0.5, le=6.0)
+
+
+class BacktestBody(BaseModel):
+    strategy: Literal["sma_cross", "rsi_reversion"]
+    params: dict[str, float] = Field(default_factory=dict)
+    symbols: list[str] = Field(min_length=1, max_length=10)
+    range: Literal["1y", "2y", "5y", "10y"] = "5y"
+    allow_short: bool = False
+    cost_pct: float = Field(default=0.30, ge=0, le=5)
+
+
+class AutoConfigBody(BaseModel):
+    strategy: Literal["sma_cross", "rsi_reversion"] | None = None
+    params: dict[str, float] | None = None
+    symbols: list[str] | None = Field(default=None, max_length=10)
+    allow_short: bool | None = None
+    atr_mult: float | None = None
+    reward_risk: float | None = None
+
+
+class AutoEnableBody(BaseModel):
+    authorized: bool = False
+    confirm: str = Field(default="", max_length=40)
+
+
+class QAScanBody(BaseModel):
+    url: str = Field(min_length=3, max_length=500)
+    authorized: bool = False
+    max_pages: int = Field(default=15, ge=1, le=30)
+    check_external: bool = True
+
+
+class QASummaryBody(BaseModel):
+    provider: Literal["openai", "ollama", "gemini"] = "ollama"
+
+
+class AutomationCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    action: Literal[
+        "chat", "monitor_report", "security_scan", "qa_scan", "backup",
+        "trading_digest",
+    ] = "monitor_report"
+    prompt: str = Field(default="", max_length=4000)
+    target: str = Field(default="", max_length=500)
+    provider: Literal["ollama", "openai", "gemini"] = "ollama"
+    interval_minutes: int = Field(default=60, ge=1, le=10080)
+    schedule_type: Literal["interval", "time", "once"] = "interval"
+    time_of_day: str | None = Field(default=None, max_length=5)
+    days_of_week: list[int] | None = Field(default=None, max_length=7)
+    run_at: str | None = Field(default=None, max_length=32)
+    authorized: bool = False
+    enabled: bool = False
+
+
+class AutomationUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    action: Literal[
+        "chat", "monitor_report", "security_scan", "qa_scan", "backup",
+        "trading_digest",
+    ] | None = None
+    prompt: str | None = Field(default=None, max_length=4000)
+    target: str | None = Field(default=None, max_length=500)
+    provider: Literal["ollama", "openai", "gemini"] | None = None
+    interval_minutes: int | None = Field(default=None, ge=1, le=10080)
+    schedule_type: Literal["interval", "time", "once"] | None = None
+    time_of_day: str | None = Field(default=None, max_length=5)
+    days_of_week: list[int] | None = Field(default=None, max_length=7)
+    run_at: str | None = Field(default=None, max_length=32)
+    authorized: bool | None = None
+    enabled: bool | None = None
+
+
+def _title_from(message: str) -> str:
+    compact = " ".join(message.split())
+
+    if not compact:
+        return "New conversation"
+
+    return compact if len(compact) <= 60 else compact[:57] + "..."
+
+
+def _conversation_payload(
+    system_prompt: str,
+    history: list[dict],
+    message: str,
+) -> list[dict]:
+    conversation: list[dict] = []
+
+    if system_prompt:
+        conversation.append({
+            "role": "system",
+            "content": system_prompt
+        })
+
+    conversation.extend({
+        "role": item["role"],
+        "content": item["content"]
+    } for item in history)
+
+    conversation.append({
+        "role": "user",
+        "content": message
+    })
+
+    return conversation
+
+
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "online",
+        "app": APP_NAME,
+        "version": APP_VERSION
+    }
+
+
+def _remove_file(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+@app.get("/api/backup")
+async def backup_status():
+    backups = await asyncio.to_thread(db.list_backups)
+
+    return {
+        "backups": backups,
+        "database_size": await asyncio.to_thread(db.database_size),
+        "directory": str(db.BACKUP_DIR),
+        "keep": db.MAX_LOCAL_BACKUPS,
+    }
+
+
+@app.post("/api/backup", status_code=201)
+async def create_backup():
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    destination = db.BACKUP_DIR / f"nexus-{stamp}-{uuid.uuid4().hex[:6]}.db"
+
+    try:
+        result = await asyncio.to_thread(db.backup_database, destination)
+    except OSError as exc:
+        raise HTTPException(500, f"Could not create the backup: {exc}") from exc
+
+    await asyncio.to_thread(db.prune_backups)
+    return result
+
+
+@app.get("/api/backup/database")
+async def download_database():
+    handle, path = tempfile.mkstemp(prefix="nexus-download-", suffix=".db")
+    os.close(handle)
+
+    try:
+        await asyncio.to_thread(db.backup_database, path)
+    except OSError as exc:
+        _remove_file(path)
+        raise HTTPException(500, f"Could not build the snapshot: {exc}") from exc
+
+    return FileResponse(
+        path,
+        media_type="application/vnd.sqlite3",
+        filename=f"nexus-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.db",
+        background=BackgroundTask(_remove_file, path),
+    )
+
+
+@app.post("/api/backup/restore")
+async def restore_backup(request: BackupRestore):
+    if request.confirm.strip().upper() != "RESTORE":
+        raise HTTPException(400, 'Type "RESTORE" to confirm.')
+
+    try:
+        result = await asyncio.to_thread(db.restore_database, request.filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(500, f"Could not restore the backup: {exc}") from exc
+
+    # Re-apply migrations, then reset in-memory module state to the restored data.
+    for module in (db, automations, security, trading, qa):
+        await asyncio.to_thread(module.init_db)
+
+    await asyncio.to_thread(
+        notifications.notify,
+        "Database restored",
+        f"Restored {result['restored']}. Safety copy: {result['pre_restore']['name']}.",
+    )
+
+    return result
+
+
+@app.get("/api/ai/status")
+async def ai_status():
+    ollama_available = False
+
+    try:
+        async with httpx.AsyncClient(timeout=2.5) as client:
+            response = await client.get(
+                f"{OLLAMA_BASE_URL}/api/tags"
+            )
+            ollama_available = response.is_success
+    except httpx.HTTPError:
+        pass
+
+    return {
+        "openai_configured": bool(OPENAI_API_KEY),
+        "openai_model": OPENAI_MODEL,
+        "gemini_configured": bool(GEMINI_API_KEY),
+        "gemini_model": GEMINI_MODEL,
+        "ollama_available": ollama_available,
+        "ollama_model": OLLAMA_MODEL,
+        "ollama_base_url": OLLAMA_BASE_URL
+    }
+
+
+@app.get("/api/monitor")
+async def monitor_snapshot():
+    snapshot = await asyncio.to_thread(monitor.snapshot)
+    samples = await asyncio.to_thread(monitor.history)
+
+    return {"snapshot": snapshot, "samples": samples}
+
+
+@app.get("/api/monitor/history")
+async def monitor_history():
+    samples = await asyncio.to_thread(monitor.history)
+    return {"samples": samples}
+
+
+@app.get("/api/conversations")
+async def conversations():
+    items = await asyncio.to_thread(db.list_conversations)
+    return {"conversations": items}
+
+
+@app.get("/api/conversations/{conversation_id}")
+async def conversation(conversation_id: str):
+    data = await asyncio.to_thread(
+        db.get_conversation, conversation_id
+    )
+
+    if data is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found."
+        )
+
+    return data
+
+
+@app.delete("/api/conversations/{conversation_id}")
+async def delete_conversation(conversation_id: str):
+    deleted = await asyncio.to_thread(
+        db.delete_conversation, conversation_id
+    )
+
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found."
+        )
+
+    return {"deleted": True, "id": conversation_id}
+
+
+@app.post("/api/ai/chat")
+async def ai_chat(request: ChatRequest):
+    message = request.message.strip()
+
+    if not message:
+        raise HTTPException(
+            status_code=400,
+            detail="Message cannot be empty."
+        )
+
+    conversation_id = request.conversation_id
+
+    if conversation_id:
+        existing = await asyncio.to_thread(
+            db.get_conversation, conversation_id
+        )
+
+        if existing is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found."
+            )
+    else:
+        created = await asyncio.to_thread(
+            db.create_conversation,
+            _title_from(message),
+            request.provider
+        )
+        conversation_id = created["id"]
+
+    history = await asyncio.to_thread(
+        db.get_recent_messages, conversation_id, HISTORY_LIMIT
+    )
+
+    conversation = _conversation_payload(
+        SYSTEM_PROMPT, history, message
+    )
+
+    if request.provider == "openai":
+        if not OPENAI_API_KEY:
+            raise HTTPException(
+                status_code=503,
+                detail="OpenAI API key is missing."
+            )
+
+        try:
+            client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+
+            response = await client.responses.create(
+                model=OPENAI_MODEL,
+                input=conversation
+            )
+
+            reply = response.output_text
+
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"OpenAI request failed: {str(exc)}"
+            ) from exc
+
+        model = OPENAI_MODEL
+        
+    elif request.provider == "gemini":
+        if not GEMINI_API_KEY:
+            raise HTTPException(
+                status_code=503,
+                detail="Gemini API key is missing."
+            )
+
+        try:
+            client = AsyncOpenAI(
+                api_key=GEMINI_API_KEY,
+                base_url=f"{GEMINI_BASE_URL}/openai/"
+            )
+
+            response = await client.chat.completions.create(
+                model=GEMINI_MODEL,
+                messages=conversation
+            )
+
+            reply = response.choices[0].message.content or ""
+
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Gemini request failed: {str(exc)}"
+            ) from exc
+
+        model = GEMINI_MODEL
+
+    else:
+        try:
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                response = await client.post(
+                    f"{OLLAMA_BASE_URL}/api/chat",
+                    json={
+                        "model": OLLAMA_MODEL,
+                        "messages": conversation,
+                        "stream": False
+                    }
+                )
+
+                response.raise_for_status()
+                payload = response.json()
+
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Cannot reach Ollama. Check that it is running."
+                )
+            ) from exc
+
+        reply = payload.get(
+            "message", {}
+        ).get("content", "")
+
+        model = OLLAMA_MODEL
+
+    if not reply:
+        raise HTTPException(
+            status_code=502,
+            detail=f"{request.provider} returned an empty response."
+        )
+
+    await asyncio.to_thread(
+        db.add_exchange,
+        conversation_id,
+        message,
+        reply,
+        request.provider,
+        model
+    )
+
+    return {
+        "provider": request.provider,
+        "model": model,
+        "reply": reply,
+        "conversation_id": conversation_id
+    }
+
+
+@app.get("/api/automations")
+async def list_automations():
+    items = await asyncio.to_thread(automations.list_automations)
+    stats = await asyncio.to_thread(automations.stats)
+
+    return {
+        "automations": items,
+        "engine_enabled": AUTOMATIONS_ENABLED,
+        "stats": stats,
+        "timezone": automations.local_timezone_label()
+    }
+
+
+@app.post("/api/automations", status_code=201)
+async def create_automation(request: AutomationCreate):
+    name = request.name.strip()
+    prompt = request.prompt.strip()
+
+    if not name:
+        raise HTTPException(400, "Automation name is required.")
+
+    if request.action == "chat" and not prompt:
+        raise HTTPException(400, "A chat automation needs a prompt.")
+
+    try:
+        created = await asyncio.to_thread(
+            automations.create_automation,
+            name,
+            request.action,
+            prompt,
+            request.provider,
+            request.interval_minutes,
+            request.authorized,
+            request.enabled,
+            request.schedule_type,
+            request.time_of_day,
+            request.days_of_week,
+            request.run_at,
+            request.target,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    return created
+
+
+@app.patch("/api/automations/{automation_id}")
+async def update_automation(
+    automation_id: str, request: AutomationUpdate
+):
+    changes = {
+        key: value
+        for key, value in request.model_dump().items()
+        if value is not None
+    }
+
+    if "days_of_week" in changes:
+        changes["days_of_week"] = ",".join(str(day) for day in changes["days_of_week"])
+
+    if "name" in changes:
+        changes["name"] = changes["name"].strip()
+
+        if not changes["name"]:
+            raise HTTPException(400, "Automation name is required.")
+
+    try:
+        updated = await asyncio.to_thread(
+            automations.update_automation, automation_id, changes
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    if updated is None:
+        raise HTTPException(404, "Automation not found.")
+
+    return updated
+
+
+@app.delete("/api/automations/{automation_id}")
+async def delete_automation(automation_id: str):
+    deleted = await asyncio.to_thread(
+        automations.delete_automation, automation_id
+    )
+
+    if not deleted:
+        raise HTTPException(404, "Automation not found.")
+
+    return {"deleted": True, "id": automation_id}
+
+
+@app.get("/api/automations/{automation_id}/runs")
+async def automation_runs(automation_id: str, limit: int = 10):
+    existing = await asyncio.to_thread(
+        automations.get_automation, automation_id
+    )
+
+    if existing is None:
+        raise HTTPException(404, "Automation not found.")
+
+    items = await asyncio.to_thread(
+        automations.list_runs,
+        automation_id,
+        max(1, min(limit, 50)),
+    )
+
+    return {"runs": items}
+
+
+@app.post("/api/automations/{automation_id}/run")
+async def run_automation(automation_id: str):
+    if not AUTOMATIONS_ENABLED:
+        raise HTTPException(
+            403, "Automation engine is disabled in the backend settings."
+        )
+
+    job = await asyncio.to_thread(
+        automations.get_automation, automation_id
+    )
+
+    if job is None:
+        raise HTTPException(404, "Automation not found.")
+
+    if not job["authorized"]:
+        raise HTTPException(403, "Automation is not authorized.")
+
+    if automation_id in _running_jobs:
+        raise HTTPException(409, "Automation is already running.")
+
+    _running_jobs.add(automation_id)
+
+    try:
+        run = await _execute_job(job, "manual")
+    finally:
+        _running_jobs.discard(automation_id)
+
+    return {"run": run}
+
+
+# --------------------------------------------------------------- security
+
+
+@app.get("/api/security")
+async def security_overview():
+    return await asyncio.to_thread(security.overview)
+
+
+@app.post("/api/security/scan")
+async def security_scan():
+    if security.scan_lock.locked():
+        raise HTTPException(status_code=409, detail="A scan is already running.")
+
+    async with security.scan_lock:
+        try:
+            result = await security.run_quick_scan()
+        except Exception:
+            logger.exception("Security scan failed")
+            raise HTTPException(status_code=500, detail="Security scan failed. See server log.")
+
+    return result
+
+
+@app.post("/api/security/portscan")
+async def security_portscan(request: PortScanRequest):
+    if security.scan_lock.locked():
+        raise HTTPException(status_code=409, detail="A scan is already running.")
+
+    async with security.scan_lock:
+        try:
+            return await security.run_port_scan(request.target, request.authorized)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error))
+        except Exception:
+            logger.exception("Port scan failed")
+            raise HTTPException(status_code=500, detail="Port scan failed. See server log.")
+
+
+@app.get("/api/security/findings")
+async def security_findings(status: Literal["open", "dismissed", "resolved"] = "open"):
+    return {"findings": await asyncio.to_thread(security.list_findings, status)}
+
+
+@app.patch("/api/security/findings/{finding_id}")
+async def security_finding_update(finding_id: int, request: FindingUpdate):
+    finding = await asyncio.to_thread(security.update_finding, finding_id, request.status)
+
+    if finding is None:
+        raise HTTPException(status_code=404, detail="Finding not found.")
+
+    return finding
+
+
+@app.get("/api/security/devices")
+async def security_devices():
+    return {"devices": await asyncio.to_thread(security.list_devices)}
+
+
+@app.patch("/api/security/devices/{mac}")
+async def security_device_update(mac: str, request: DeviceUpdate):
+    device = await asyncio.to_thread(security.update_device, mac, request.trusted, request.label)
+
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found.")
+
+    return device
+
+
+@app.get("/api/security/runs")
+async def security_runs(limit: int = 15):
+    return {"runs": await asyncio.to_thread(security.list_runs, max(1, min(limit, 100)))}
+
+
+# ---------------------------------------------------------------- trading
+
+
+def _bad_request(error: Exception) -> HTTPException:
+    return HTTPException(status_code=422, detail=str(error))
+
+
+@app.get("/api/trading/status")
+async def trading_status():
+    return await trading.status()
+
+
+@app.post("/api/trading/mode")
+async def trading_mode(request: ModeBody):
+    try:
+        return {"mode": trading.set_mode(request.mode, request.confirm)}
+    except ValueError as error:
+        raise _bad_request(error)
+
+
+@app.post("/api/trading/test-connection")
+async def trading_test_connection(request: TestConnectionBody):
+    try:
+        return await trading.test_connection(request.mode)
+    except ValueError as error:
+        raise _bad_request(error)
+
+
+@app.post("/api/trading/kill")
+async def trading_kill(request: KillBody):
+    if request.engaged:
+        trading.engage_kill("Engaged by user")
+    elif request.confirm == "RELEASE":
+        trading.release_kill()
+    else:
+        raise HTTPException(status_code=422, detail='Type "RELEASE" to release the kill switch.')
+
+    return trading.get_kill()
+
+
+@app.put("/api/trading/limits")
+async def trading_limits(request: LimitsBody):
+    try:
+        return trading.set_limits(request.model_dump(exclude_none=True))
+    except ValueError as error:
+        raise _bad_request(error)
+
+
+@app.get("/api/trading/watchlist")
+async def trading_watchlist():
+    return {"quotes": await trading.watchlist_quotes()}
+
+
+@app.post("/api/trading/watchlist/{symbol}")
+async def trading_watch_add(symbol: str):
+    try:
+        return await trading.add_watch(symbol)
+    except ValueError as error:
+        raise _bad_request(error)
+
+
+@app.delete("/api/trading/watchlist/{symbol}")
+async def trading_watch_remove(symbol: str):
+    return {"symbols": await asyncio.to_thread(trading.remove_watch, symbol)}
+
+
+@app.get("/api/trading/chart/{symbol}")
+async def trading_chart(symbol: str, range: Literal["1mo", "3mo", "6mo", "1y", "2y"] = "6mo"):
+    try:
+        return await trading.chart(symbol, range)
+    except ValueError as error:
+        raise _bad_request(error)
+    except marketdata.MarketDataError as error:
+        raise HTTPException(status_code=502, detail=str(error))
+
+
+@app.post("/api/trading/size")
+async def trading_size(request: SizeBody):
+    try:
+        return await trading.suggest_order(request.symbol, request.side, request.atr_mult, request.reward_risk)
+    except ValueError as error:
+        raise _bad_request(error)
+    except (marketdata.MarketDataError, trading.BrokerError) as error:
+        raise HTTPException(status_code=502, detail=str(error))
+
+
+@app.post("/api/trading/orders/preview")
+async def trading_preview(request: OrderBody):
+    return await trading.preview_order(request.model_dump(exclude={"confirm"}))
+
+
+@app.post("/api/trading/orders")
+async def trading_order(request: OrderBody):
+    try:
+        return await trading.submit_order(request.model_dump(exclude={"confirm"}), "manual", request.confirm)
+    except ValueError as error:
+        raise _bad_request(error)
+    except trading.OrderRejected as error:
+        raise HTTPException(status_code=422, detail="; ".join(error.reasons))
+
+
+@app.post("/api/trading/positions/{symbol}/close")
+async def trading_close(symbol: str):
+    try:
+        return await trading.close_position(symbol)
+    except trading.OrderRejected as error:
+        raise HTTPException(status_code=422, detail="; ".join(error.reasons))
+
+
+@app.post("/api/trading/flatten")
+async def trading_flatten():
+    try:
+        return await trading.flatten_all()
+    except trading.OrderRejected as error:
+        raise HTTPException(status_code=502, detail="; ".join(error.reasons))
+
+
+@app.post("/api/trading/backtest")
+async def trading_backtest(request: BacktestBody):
+    try:
+        return await trading.run_backtest(
+            request.strategy, request.params, request.symbols, request.range,
+            request.allow_short, request.cost_pct,
+        )
+    except ValueError as error:
+        raise _bad_request(error)
+    except marketdata.MarketDataError as error:
+        raise HTTPException(status_code=502, detail=str(error))
+
+
+@app.get("/api/trading/auto")
+async def trading_auto():
+    return {"auto": trading.auto_state(), "log": await asyncio.to_thread(trading.auto_log)}
+
+
+@app.put("/api/trading/auto/config")
+async def trading_auto_config(request: AutoConfigBody):
+    try:
+        return trading.set_auto_config(request.model_dump(exclude_none=True))
+    except ValueError as error:
+        raise _bad_request(error)
+
+
+@app.get("/api/trading/auto/preview")
+async def trading_auto_preview():
+    try:
+        return {"plans": await trading.auto_preview()}
+    except trading.BrokerError as error:
+        raise HTTPException(status_code=502, detail=str(error))
+
+
+@app.post("/api/trading/auto/enable")
+async def trading_auto_enable(request: AutoEnableBody):
+    try:
+        return trading.enable_auto(request.authorized, request.confirm)
+    except ValueError as error:
+        raise _bad_request(error)
+
+
+@app.post("/api/trading/auto/disable")
+async def trading_auto_disable():
+    trading.disable_auto("user request")
+    return trading.auto_state()
+
+
+# --------------------------------------------------------------- QA scanner
+
+
+@app.post("/api/qa/scans")
+async def qa_start(request: QAScanBody):
+    try:
+        return await qa.start_scan(request.url, request.authorized, request.max_pages, request.check_external)
+    except qa.ScanError as error:
+        code = 409 if "already running" in str(error) else 422
+        raise HTTPException(status_code=code, detail=str(error))
+
+
+@app.get("/api/qa/scans")
+async def qa_list():
+    return {"scans": await asyncio.to_thread(qa.list_scans)}
+
+
+@app.get("/api/qa/scans/{scan_id}")
+async def qa_get(scan_id: str):
+    scan = await asyncio.to_thread(qa.get_scan, scan_id)
+
+    if scan is None:
+        raise HTTPException(status_code=404, detail="Scan not found.")
+
+    return scan
+
+
+@app.post("/api/qa/scans/{scan_id}/cancel")
+async def qa_cancel(scan_id: str):
+    return {"cancelled": qa.cancel_scan(scan_id)}
+
+
+@app.delete("/api/qa/scans/{scan_id}")
+async def qa_delete(scan_id: str):
+    if not await asyncio.to_thread(qa.delete_scan, scan_id):
+        raise HTTPException(status_code=404, detail="Scan not found or still running.")
+
+    return {"deleted": True}
+
+
+@app.post("/api/qa/scans/{scan_id}/ai-summary")
+async def qa_ai_summary(scan_id: str, request: QASummaryBody):
+    scan = await asyncio.to_thread(qa.get_scan, scan_id)
+
+    if scan is None or not scan["report"]:
+        raise HTTPException(status_code=404, detail="Finished scan not found.")
+
+    try:
+        text, model = await _provider_reply(request.provider, qa.summary_prompt(scan["report"]))
+    except Exception as error:
+        logger.exception("QA summary failed")
+        raise HTTPException(status_code=503, detail=f"AI provider failed: {type(error).__name__}")
+
+    text = text.strip()[:6000]
+    await asyncio.to_thread(qa.save_summary, scan_id, text)
+    return {"summary": text, "model": model}
+
+
+@app.get("/api/qa/scans/{scan_id}/report.{fmt}")
+async def qa_report(scan_id: str, fmt: Literal["html", "md"]):
+    scan = await asyncio.to_thread(qa.get_scan, scan_id)
+
+    if scan is None or not scan["report"]:
+        raise HTTPException(status_code=404, detail="Finished scan not found.")
+
+    body = qa.to_html(scan) if fmt == "html" else qa.to_markdown(scan)
+    media = "text/html; charset=utf-8" if fmt == "html" else "text/markdown; charset=utf-8"
+    return Response(body, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="qa-report-{scan_id}.{fmt}"'})

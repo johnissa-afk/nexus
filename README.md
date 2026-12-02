@@ -1,0 +1,265 @@
+# NEXUS — Personal Tech Command Center
+
+NEXUS is a local-first dashboard with six active modules:
+1. JARVIS AI Assistant
+2. Automation
+3. Cybersecurity Center (your own devices/network only)
+4. AI QA Scanner (only websites you own or are authorized to test)
+5. Trading Intelligence (simulator and Alpaca paper by default; live is opt-in)
+6. System Monitor
+
+## Current milestone (v0.10.0)
+- React dashboard with all six modules active. Sensitive modules stay behind
+  explicit authorization, typed confirmations, or both.
+- FastAPI backend with chat, conversation, telemetry, automation, security, QA,
+  and trading endpoints.
+- JARVIS chat against Ollama, OpenAI, or Gemini, with a server-side system prompt.
+- Conversations and messages persisted locally in SQLite (`backend/data/nexus.db`).
+- Conversation picker, new-chat, and delete controls in the JARVIS panel.
+- System Monitor: live CPU, per-core load, memory, disks, network throughput, and top
+  processes, sampled every 3 seconds. Read-only; telemetry stays in memory on this machine.
+- Automation: run allowlisted jobs every N minutes, on chosen weekdays at a fixed
+  local time, or once at a specific date and time. Actions are system reports,
+  AI prompts, security scans, authorized QA scans, local database backups, and
+  trading digests. Jobs can be edited in place (name, action, prompt/target,
+  schedule, authorization). One-off jobs pause themselves after running. Jobs are
+  drafts until authorized; every run is logged; only allowlisted actions exist
+  (no shell commands). A run missed by more than 15 minutes is skipped and logged
+  instead of running late (a missed one-off is paused).
+- Cybersecurity Center: read-only checks of this machine and your own network.
+  Listening ports with owning process, LAN device inventory (new devices flagged until
+  trusted), Windows posture (firewall, Defender, definitions age, pending updates via
+  fixed PowerShell queries), and an authorized port scan limited to private ranges
+  (max /24, fixed port list, hostnames rejected). Devices show reverse-DNS/NetBIOS
+  names and the vendor behind their MAC, using a local copy of the public IEEE OUI
+  registry (`backend/data/oui.csv`, refreshed monthly). Findings auto-resolve when the
+  condition clears, and the latest snapshot survives restarts. Every scan also audits
+  Windows startup entries (`Win32_StartupCommand`); new entries are flagged, and ones
+  launching from temp, download, or public folders are raised to medium. Devices track
+  presence: a trusted device coming back online or changing IP is reported, and offline
+  devices stay in the inventory tagged OFFLINE. Schedule recurring scans with the
+  `security_scan` automation action.
+- AI QA Scanner: passive GET/HEAD checks for sites you own or may test. Security
+  headers, TLS, links, SEO, accessibility, and performance hints. It never submits
+  forms, logs in, runs JavaScript, or sends exploit payloads. Each report is
+  self-contained, with HTML/Markdown export, history comparison, and an optional AI
+  summary.
+- Trading Intelligence: local simulator, Alpaca paper, and opt-in Alpaca live.
+  Backtests, charts, risk limits, stops on every entry, kill switch, and an optional
+  SMA auto-trader. The mode always resets to the simulator and auto-trading to OFF
+  when the backend restarts. A read-only connection test checks paper or live keys
+  before you switch, and a background poller toasts when Alpaca orders fill, cancel,
+  expire, or are rejected. A once-per-day digest after the US close reports equity,
+  day P&L, and open positions when there was activity.
+- Local data backup: download a consistent SQLite snapshot, keep timestamped
+  copies under `backend/data/backups` (last 10 by default), and restore a copy
+  with a typed confirmation. A safety snapshot is written before every restore.
+  Use the Backup panel on the Overview page.
+- Desktop notifications: Windows toasts when a scheduled automation finishes or
+  fails, when a security scan finds new devices/ports, when a QA scan completes,
+  and for trading events (orders, exits, kill switch, auto-trader changes).
+  Set `NOTIFICATIONS_ENABLED=false` to silence everything, or
+  `TRADING_NOTIFICATIONS=false` to silence trading only.
+
+## Requirements
+- Windows 11
+- Python 3.11 or newer
+- Node.js 20 LTS or newer
+- Git (optional)
+
+## 1. Open PowerShell in this folder
+
+### Backend
+```powershell
+cd backend
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+Copy-Item .env.example .env
+uvicorn app.main:app --reload
+```
+
+Backend: http://127.0.0.1:8000  
+API docs: http://127.0.0.1:8000/docs  
+Health check: http://127.0.0.1:8000/api/health
+
+Run the backend as administrator for complete process names in security scans.
+
+### Frontend
+Open a **second** PowerShell window:
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+Open the local URL printed by Vite (normally http://localhost:5173).
+
+If PowerShell blocks activation, run this once in the same terminal:
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+```
+Then activate the environment again.
+
+### Tests
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+```
+Tests use a throwaway database under the system temp folder; they never touch
+`backend/data/nexus.db`. Coverage includes the trading risk engine and order
+status alerts, schedule parsing and automation allowlisting, backup/restore
+guards, and ARP/OUI parsing.
+
+## Key endpoints
+
+**Core**
+- `GET /api/health` — service status and version
+- `GET /api/ai/status` — which providers are configured/reachable
+- `POST /api/ai/chat` — send a message; creates a conversation if `conversation_id` is omitted
+- `GET /api/conversations`, `GET /api/conversations/{id}`, `DELETE /api/conversations/{id}`
+- `GET /api/monitor`, `GET /api/monitor/history`
+
+**Automation**
+- `GET /api/automations` — jobs, engine switch state, run totals, local timezone
+- `POST /api/automations` — create a job (interval, weekly time, or one-off `run_at`)
+- `PATCH /api/automations/{id}` — rename, reschedule, authorize, enable, or pause
+- `DELETE /api/automations/{id}` — remove a job and its run history
+- `POST /api/automations/{id}/run` — run an authorized job immediately
+- `GET /api/automations/{id}/runs` — recent runs, including output or error
+
+**Cybersecurity**
+- `GET /api/security` — overview, finding counts, latest scan snapshot
+- `POST /api/security/scan` — quick scan (ports, devices, posture, startup entries)
+- `POST /api/security/portscan` — authorized private-range port scan
+- `GET /api/security/findings?status=open|dismissed|resolved`
+- `PATCH /api/security/findings/{id}` — dismiss or reopen
+- `GET /api/security/devices`, `PATCH /api/security/devices/{mac}` — trust or label
+- `GET /api/security/runs` — scan audit log
+
+**AI QA Scanner**
+- `POST /api/qa/scans` — start a passive scan (requires authorization)
+- `GET /api/qa/scans`, `GET /api/qa/scans/{id}`
+- `POST /api/qa/scans/{id}/cancel`, `DELETE /api/qa/scans/{id}`
+- `POST /api/qa/scans/{id}/ai-summary` — optional summary of finding titles
+- `GET /api/qa/scans/{id}/report.html|.md` — export a report
+
+**Trading**
+- `GET /api/trading/status`, `POST /api/trading/mode`
+- `POST /api/trading/test-connection` — read-only broker check (sim, paper, or live)
+- `POST /api/trading/kill`, `PUT /api/trading/limits`
+- `GET /api/trading/watchlist`, `POST/DELETE /api/trading/watchlist/{symbol}`
+- `GET /api/trading/chart/{symbol}`, `POST /api/trading/size`
+- `POST /api/trading/orders/preview`, `POST /api/trading/orders`
+- `POST /api/trading/positions/{symbol}/close`, `POST /api/trading/flatten`
+- `POST /api/trading/backtest`
+- `GET /api/trading/auto`, `PUT /api/trading/auto/config`, `GET /api/trading/auto/preview`
+- `POST /api/trading/auto/enable|disable`
+
+**Data**
+- `GET /api/backup` — local backup list, database size, backup directory
+- `POST /api/backup` — write a timestamped snapshot to `backend/data/backups`
+- `GET /api/backup/database` — download a consistent SQLite snapshot
+- `POST /api/backup/restore` — replace the database from a verified local snapshot
+  (requires `"confirm": "RESTORE"`; saves a pre-restore copy first)
+
+## Environment (`backend/.env`)
+
+Provider keys are optional; Ollama works without any. `OPENAI_API_KEY`,
+`GEMINI_API_KEY`, and Ollama settings live only in the backend.
+
+Automation:
+- `AUTOMATIONS_ENABLED=true` — global kill switch for scheduled jobs
+- `AUTOMATION_TICK_SECONDS=15` — scheduler check interval
+
+Notifications:
+- `NOTIFICATIONS_ENABLED=true` — Windows toast alerts for background events
+- `TRADING_NOTIFICATIONS=true` — trading-only toasts (orders, exits, kill switch,
+  auto-trader changes); set `false` to keep other alerts but silence trading
+- `NEXUS_TOAST_APP_ID=NEXUS` — optional toast source name
+
+Backups:
+- `NEXUS_BACKUP_DIR` — where local snapshots are written (default `backend/data/backups`)
+- `NEXUS_BACKUP_KEEP=10` — how many local copies to keep
+
+Security:
+- `NEXUS_OUI_PATH` — where the IEEE vendor registry is cached
+  (default `backend/data/oui.csv`); refreshed at most monthly, scans work offline
+
+Trading:
+- `SIM_STARTING_CASH=10000`
+- `ALPACA_PAPER_KEY_ID`, `ALPACA_PAPER_SECRET` — paper account
+- `ALPACA_LIVE_KEY_ID`, `ALPACA_LIVE_SECRET`, `TRADING_LIVE_ENABLED=false` — real money,
+  separately gated; use trading-permission keys only, never withdrawal permissions
+
+See `.env.example` for the complete list.
+
+## Project layout
+```text
+NEXUS/
+  backend/
+    app/
+      main.py            API routes, chat providers, scheduler wiring
+      db.py              SQLite helpers and database snapshots
+      notifications.py   best-effort Windows toast alerts
+      monitor.py         psutil telemetry
+      automations.py     automation storage and scheduling
+      security.py        local/network security checks
+      qa.py              passive website QA scanner
+      marketdata.py      Yahoo Finance quotes, bars, indicators
+      backtest.py        backtest engine
+      trading.py         simulator, Alpaca brokers, risk engine, auto-trader
+    data/nexus.db        (created on first run; git-ignored)
+    requirements.txt
+    .env.example
+  frontend/
+    index.html
+    package.json
+    vite.config.js
+    src/
+      main.jsx
+      App.jsx
+      SystemMonitor.jsx
+      Automations.jsx
+      Security.jsx
+      QAScanner.jsx
+      Trading.jsx
+      styles.css
+  .gitignore
+```
+
+## Safety model
+- System Monitor is read-only: it samples psutil counters and never changes system state.
+- Automation is allowlisted and consent-based: only `monitor_report`, `chat`,
+  `security_scan`, `qa_scan`, `backup`, and `trading_digest` actions can exist, a job
+  must be authorized before it is enabled, and every run is recorded. QA scans require
+  a target you are authorized to test. Nothing can execute shell commands.
+  `AUTOMATIONS_ENABLED=false` disables scheduled runs.
+- Cybersecurity scans are read-only and limited to this machine and private ranges.
+  PowerShell is invoked only with fixed, hard-coded scripts. Port scans need explicit
+  authorization and cannot target public addresses or hostnames.
+- QA scans use plain GET/HEAD only, identify themselves, rate-limit requests, and refuse
+  link-local/metadata targets (including on redirects). Only scan sites you own or are
+  authorized to test.
+- Trading defaults to the simulator. Paper and live keys are separate environment
+  variables. Live requires `TRADING_LIVE_ENABLED=true`, a typed confirmation to switch
+  mode, and a typed `LIVE` on every manual order. Every entry needs a stop; risk limits
+  are capped in code; the kill switch blocks new risk. Never put exchange secrets in
+  frontend code, and never use withdrawal-enabled keys.
+- Conversations, scan history, automation runs, and the trading ledger are stored in
+  plain text in `backend/data/nexus.db` on this machine. Delete that file while the
+  backend is stopped to reset local state. Backup copies contain exactly the same
+  data, so keep `backend/data/backups` as private as the database itself.
+- Desktop notifications are advisory only. They use the Windows toast API through
+  PowerShell and never change system state; failures are logged and otherwise ignored.
+- Keep `.env` private; do not commit it.
+
+## Troubleshooting
+- `py` not found: install Python from https://www.python.org/downloads/ and enable the Python Launcher.
+- `npm` not found: install Node.js LTS from https://nodejs.org/.
+- Port already in use: stop the other process or run Uvicorn with `--port 8001`.
+- Ollama unavailable: start it with `ollama serve` and make sure the model in
+  `OLLAMA_MODEL` is installed (`ollama pull llama3.2`).
+- Trading data is delayed and unofficial. A bare crypto ticker such as `BTC` is a
+  US-listed ETF; use `BTC-USD` for the coin's own price.

@@ -1,0 +1,993 @@
+import { useCallback, useEffect, useState } from 'react'
+import {
+  CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis
+} from 'recharts'
+import {
+  Bot, CircleCheck, OctagonAlert, Play, RefreshCw, ShieldAlert, Square,
+  TrendingUp, TriangleAlert
+} from 'lucide-react'
+
+const TABS = ['MARKET', 'TRADE', 'AUTO', 'BACKTEST', 'RISK & MODE']
+const MODE_LABEL = { sim: 'SIMULATOR', alpaca_paper: 'ALPACA PAPER', alpaca_live: 'LIVE · REAL MONEY' }
+const COIN_TICKERS = ['BTC', 'ETH', 'XRP', 'DOGE', 'SOL', 'ADA', 'LTC', 'BNB', 'DOT', 'AVAX', 'SHIB', 'MATIC', 'LINK', 'TRX']
+const COIN_TYPOS = { DODGE: 'DOGE' }
+const MODE_CLASS = { sim: 'cyan', alpaca_paper: 'amber', alpaca_live: 'red' }
+
+const money = value =>
+  value == null ? '—' : Number(value).toLocaleString(undefined, { style: 'currency', currency: 'USD' })
+const num = (value, digits = 2) => (value == null ? '—' : Number(value).toFixed(digits))
+const tone = value => (value > 0 ? 'green' : value < 0 ? 'red' : '')
+
+async function api(path, options) {
+  const response = await fetch(path, options)
+  const payload = await response.json().catch(() => ({}))
+
+  if (!response.ok) {
+    const detail = payload.detail
+    throw new Error(typeof detail === 'string' ? detail : 'Request failed.')
+  }
+
+  return payload
+}
+
+const post = (path, body) =>
+  api(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {})
+  })
+
+const put = (path, body) =>
+  api(path, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  })
+
+function Field({ label, children }) {
+  return (
+    <label className="tr-field">
+      <span>{label}</span>
+      {children}
+    </label>
+  )
+}
+
+function Table({ columns, rows, empty }) {
+  if (!rows.length) return <div className="sec-empty">{empty}</div>
+
+  const template = { gridTemplateColumns: columns.map(c => c.w || '1fr').join(' ') }
+
+  return (
+    <div className="proc-table">
+      <div className="sec-grid proc-head" style={template}>
+        {columns.map(c => <span key={c.label}>{c.label}</span>)}
+      </div>
+      {rows.map((row, index) => (
+        <div className="sec-grid proc-row" style={template} key={row.key ?? index}>
+          {columns.map(c => <span key={c.label} className={c.cls ? c.cls(row) : ''}>{c.render(row)}</span>)}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+export default function Trading() {
+  const [tab, setTab] = useState('MARKET')
+  const [status, setStatus] = useState(null)
+  const [error, setError] = useState(null)
+  const [notice, setNotice] = useState(null)
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await api('/api/trading/status'))
+      setError(null)
+    } catch (err) {
+      setError(err.message)
+    }
+  }, [])
+
+  useEffect(() => {
+    refresh()
+    const timer = setInterval(refresh, 10000)
+    return () => clearInterval(timer)
+  }, [refresh])
+
+  async function run(action, success) {
+    setNotice(null)
+    setError(null)
+
+    try {
+      await action()
+      if (success) setNotice(success)
+      await refresh()
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  const account = status?.account
+  const mode = status?.mode ?? 'sim'
+  const kill = status?.kill
+
+  return (
+    <section className="monitor">
+      <div className="monitor-head">
+        <div>
+          <div className="eyebrow"><TrendingUp size={13} /> TRADING INTELLIGENCE</div>
+          <h2>Trading</h2>
+          <p className="monitor-sub">
+            Not financial advice. Trading can lose money, including more than you expect.
+          </p>
+        </div>
+
+        <div className="monitor-controls">
+          <span className={`tr-pill ${MODE_CLASS[mode]}`}>{MODE_LABEL[mode]}</span>
+          <span className="muted">MARKET {status?.market_open == null ? '—' : status.market_open ? 'OPEN' : 'CLOSED'}</span>
+          <button
+            type="button"
+            className="ghost-btn danger"
+            onClick={() => run(() => post('/api/trading/kill', { engaged: true }), 'Kill switch engaged.')}
+            disabled={kill?.engaged}
+          >
+            <OctagonAlert size={12} /> KILL SWITCH
+          </button>
+        </div>
+      </div>
+
+      {kill?.engaged && (
+        <div className="health-banner red">
+          <ShieldAlert size={16} /> <b>Kill switch engaged</b>
+          <span>New positions are blocked. {kill.reason}. Release it in RISK &amp; MODE.</span>
+        </div>
+      )}
+      {mode === 'alpaca_live' && (
+        <div className="health-banner red">
+          <TriangleAlert size={16} /> <b>LIVE MODE</b>
+          <span>Orders use real money. Mode resets to the simulator when the server restarts.</span>
+        </div>
+      )}
+      {error && (
+        <div className="health-banner red"><TriangleAlert size={16} /> <b>Error</b> <span>{error}</span></div>
+      )}
+      {notice && (
+        <div className="health-banner green"><CircleCheck size={16} /> <span>{notice}</span></div>
+      )}
+
+      <div className="monitor-metrics">
+        <article className="monitor-metric">
+          <span>EQUITY</span><strong>{money(account?.equity)}</strong>
+          <small>Cash {money(account?.cash)}</small>
+        </article>
+        <article className="monitor-metric">
+          <span>TODAY</span>
+          <strong className={tone(account?.day_pnl)}>{account?.day_pnl == null ? '—' : money(account.day_pnl)}</strong>
+          <small>Limit −{status?.limits?.daily_loss_pct ?? '—'}%</small>
+        </article>
+        <article className="monitor-metric">
+          <span>POSITIONS</span><strong>{status?.positions?.length ?? 0}</strong>
+          <small>Max {status?.limits?.max_open_positions ?? '—'}</small>
+        </article>
+        <article className="monitor-metric">
+          <span>AUTO-TRADER</span>
+          <strong className={status?.auto?.enabled ? 'amber' : ''}>{status?.auto?.enabled ? 'ON' : 'OFF'}</strong>
+          <small>{status?.auto?.enabled ? status.auto.broker : 'Resets off on restart'}</small>
+        </article>
+      </div>
+
+      {status?.account == null && status?.error && (
+        <div className="health-banner amber"><TriangleAlert size={16} /> <span>{status.error}</span></div>
+      )}
+
+      <div className="sec-tabs tr-tabs">
+        {TABS.map(name => (
+          <button key={name} type="button" className={tab === name ? 'selected' : ''} onClick={() => setTab(name)}>
+            {name}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'MARKET' && <Market />}
+      {tab === 'TRADE' && <Trade status={status} run={run} setError={setError} />}
+      {tab === 'AUTO' && <Auto status={status} run={run} refresh={refresh} />}
+      {tab === 'BACKTEST' && <Backtest />}
+      {tab === 'RISK & MODE' && <RiskMode status={status} run={run} />}
+
+      <div className="monitor-foot">
+        <ShieldAlert size={13} />
+        Delayed data · risk limits enforced on every order · keys stay in backend/.env
+      </div>
+    </section>
+  )
+}
+
+/* ---------------------------------------------------------------- MARKET */
+
+function Market() {
+  const [quotes, setQuotes] = useState([])
+  const [symbol, setSymbol] = useState('')
+  const [selected, setSelected] = useState(null)
+  const [range, setRange] = useState('6mo')
+  const [chart, setChart] = useState(null)
+  const [error, setError] = useState(null)
+  const [warning, setWarning] = useState(null)
+
+  const load = useCallback(async () => {
+    try {
+      setQuotes((await api('/api/trading/watchlist')).quotes)
+    } catch (err) {
+      setError(err.message)
+    }
+  }, [])
+
+  useEffect(() => { load() }, [load])
+
+  useEffect(() => {
+    if (!selected) return
+
+    api(`/api/trading/chart/${selected}?range=${range}`)
+      .then(data => { setChart(data); setError(null) })
+      .catch(err => { setChart(null); setError(err.message) })
+  }, [selected, range])
+
+  async function add(event) {
+    event.preventDefault()
+
+    try {
+      const result = await post(`/api/trading/watchlist/${encodeURIComponent(symbol.trim().toUpperCase())}`)
+      setSymbol('')
+      setWarning(result.warning)
+      setError(null)
+      await load()
+    } catch (err) {
+      setWarning(null)
+      setError(err.message)
+    }
+  }
+
+  async function swapToCoin(name) {
+    const coin = COIN_TYPOS[name] ?? name
+
+    try {
+      await api(`/api/trading/watchlist/${name}`, { method: 'DELETE' })
+      const result = await post(`/api/trading/watchlist/${coin}-USD`)
+      setWarning(result.warning)
+      if (selected === name) { setSelected(null); setChart(null) }
+    } catch (err) {
+      setError(err.message)
+    }
+
+    load()
+  }
+
+  async function remove(name) {
+    await api(`/api/trading/watchlist/${name}`, { method: 'DELETE' })
+    if (selected === name) { setSelected(null); setChart(null) }
+    load()
+  }
+
+  const points = chart?.bars.map((bar, index) => ({
+    t: bar.t, close: bar.c, sma20: chart.sma20[index], sma50: chart.sma50[index]
+  })) ?? []
+  const last = (list) => list ? [...list].reverse().find(v => v != null) : null
+
+  return (
+    <div className="monitor-grid">
+      <article className="panel">
+        <div className="panel-head">
+          <div><span className="eyebrow">WATCHLIST</span><h3>Quotes</h3></div>
+          <button type="button" className="ghost-btn" onClick={load}><RefreshCw size={12} /> REFRESH</button>
+        </div>
+
+        <form className="sec-scan-form" onSubmit={add}>
+          <input value={symbol} onChange={e => setSymbol(e.target.value)} placeholder="Add symbol, e.g. AAPL" spellCheck="false" />
+          <button type="submit" className="ghost-btn" disabled={!symbol.trim()}>ADD</button>
+        </form>
+        {error && <div className="sec-empty red">{error}</div>}
+        {warning && <div className="health-banner amber sec-gap"><TriangleAlert size={16} /> <span>{warning}</span></div>}
+
+        <Table
+          empty="No symbols yet."
+          rows={quotes.map(q => ({ ...q, key: q.symbol }))}
+          columns={[
+            { label: 'SYMBOL', w: '90px', render: q => <button type="button" className="link-btn" onClick={() => setSelected(q.symbol)}><b>{q.symbol}</b></button> },
+            { label: 'WHAT IT IS', w: '1.6fr', render: q => q.error ? '' : `${q.name || '—'} · ${q.instrument_type || '?'}${['EQUITY', 'ETF'].includes(q.instrument_type) ? '' : ' (analysis only)'}` },
+            { label: 'PRICE', cls: q => (q.error ? 'red' : ''), render: q => q.error ? 'no data' : money(q.price) },
+            { label: 'CHG', cls: q => tone(q.change_pct), render: q => q.error ? '' : `${q.change_pct >= 0 ? '+' : ''}${num(q.change_pct)}%` },
+            { label: '', w: '150px', render: q => {
+              const coin = COIN_TYPOS[q.symbol] ?? q.symbol
+              const wantsCoin = (COIN_TICKERS.includes(coin) || q.symbol in COIN_TYPOS) && q.instrument_type !== 'CRYPTOCURRENCY'
+
+              return (
+                <span className="qa-history-right">
+                  {wantsCoin && (
+                    <button type="button" className="ghost-btn" onClick={() => swapToCoin(q.symbol)} title="Replace with the coin's own price">
+                      USE {coin}-USD
+                    </button>
+                  )}
+                  <button type="button" className="link-btn" onClick={() => remove(q.symbol)} title="Remove">×</button>
+                </span>
+              )
+            } }
+          ]}
+        />
+      </article>
+
+      <article className="panel">
+        <div className="panel-head">
+          <div><span className="eyebrow">{selected ?? 'SELECT A SYMBOL'}</span><h3>Price, SMA 20 / 50</h3></div>
+          <div className="sec-tabs">
+            {['1mo', '3mo', '6mo', '1y', '2y'].map(r => (
+              <button key={r} type="button" className={range === r ? 'selected' : ''} onClick={() => setRange(r)}>{r.toUpperCase()}</button>
+            ))}
+          </div>
+        </div>
+
+        {!chart ? <div className="sec-empty">Click a symbol to chart it.</div> : (
+          <>
+            <div style={{ width: '100%', height: 250 }}>
+              <ResponsiveContainer>
+                <LineChart data={points} margin={{ top: 6, right: 8, bottom: 0, left: 0 }}>
+                  <CartesianGrid stroke="#1d2b3d" vertical={false} />
+                  <XAxis dataKey="t" tick={{ fill: '#6f8399', fontSize: 9 }} minTickGap={40} />
+                  <YAxis domain={['auto', 'auto']} tick={{ fill: '#6f8399', fontSize: 9 }} width={44} />
+                  <Tooltip contentStyle={{ background: '#0d1724', border: '1px solid #1d2b3d', fontSize: 11 }} />
+                  <Line type="monotone" dataKey="close" stroke="#60d7ec" dot={false} strokeWidth={1.6} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="sma20" stroke="#f0b34a" dot={false} strokeWidth={1} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="sma50" stroke="#a78bfa" dot={false} strokeWidth={1} isAnimationActive={false} />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+            <div className="sec-rows">
+              <div className="sec-row"><span>RSI (14)</span><b>{num(last(chart.rsi14), 1)}</b></div>
+              <div className="sec-row"><span>ATR (14)</span><b>{num(last(chart.atr14), 2)}</b></div>
+              <div className="sec-row"><span>Indicators describe price history. They are not recommendations.</span></div>
+            </div>
+          </>
+        )}
+      </article>
+    </div>
+  )
+}
+
+/* ----------------------------------------------------------------- TRADE */
+
+const BLANK_ORDER = {
+  symbol: '', asset: 'stock', side: 'buy', intent: 'open', qty: '1',
+  type: 'market', limit_price: '', stop_loss: '', take_profit: ''
+}
+
+function Trade({ status, run, setError }) {
+  const [form, setForm] = useState(BLANK_ORDER)
+  const [preview, setPreview] = useState(null)
+  const [confirm, setConfirm] = useState('')
+  const [busy, setBusy] = useState(false)
+  const live = status?.mode === 'alpaca_live'
+
+  const update = (key, value) => { setForm(prev => ({ ...prev, [key]: value })); setPreview(null) }
+
+  const payload = () => ({
+    symbol: form.symbol.trim().toUpperCase(), asset: form.asset, side: form.side, intent: form.intent,
+    qty: Math.floor(Number(form.qty)) || 0, type: form.type,
+    limit_price: form.type === 'limit' && form.limit_price ? Number(form.limit_price) : null,
+    stop_loss: form.stop_loss ? Number(form.stop_loss) : null,
+    take_profit: form.take_profit ? Number(form.take_profit) : null
+  })
+
+  async function suggest() {
+    try {
+      const size = await post('/api/trading/size', { symbol: form.symbol.trim().toUpperCase(), side: form.side })
+      setForm(prev => ({ ...prev, intent: 'open', asset: 'stock', qty: String(size.qty),
+        stop_loss: String(size.stop_loss), take_profit: String(size.take_profit) }))
+      setPreview(null)
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  async function check() {
+    setBusy(true)
+
+    try {
+      setPreview(await post('/api/trading/orders/preview', payload()))
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function submit() {
+    setBusy(true)
+    await run(() => post('/api/trading/orders', { ...payload(), confirm }), 'Order submitted.')
+    setPreview(null)
+    setConfirm('')
+    setBusy(false)
+  }
+
+  const positions = status?.positions ?? []
+
+  return (
+    <>
+      <div className="monitor-grid">
+        <article className="panel">
+          <div className="panel-head">
+            <div><span className="eyebrow">ORDER TICKET</span><h3>{MODE_LABEL[status?.mode ?? 'sim']}</h3></div>
+          </div>
+
+          <div className="tr-form">
+            <Field label="SYMBOL">
+              <input value={form.symbol} onChange={e => update('symbol', e.target.value)}
+                placeholder={form.asset === 'option' ? 'AAPL261218C00200000' : 'AAPL'} spellCheck="false" />
+            </Field>
+            <Field label="ASSET">
+              <select value={form.asset} onChange={e => update('asset', e.target.value)}>
+                <option value="stock">Stock</option>
+                <option value="option">Option (long only)</option>
+              </select>
+            </Field>
+            <Field label="SIDE">
+              <select value={form.side} onChange={e => update('side', e.target.value)}>
+                <option value="buy">Buy</option>
+                <option value="sell">Sell</option>
+              </select>
+            </Field>
+            <Field label="INTENT">
+              <select value={form.intent} onChange={e => update('intent', e.target.value)}>
+                <option value="open">Open (short = sell to open)</option>
+                <option value="close">Close</option>
+              </select>
+            </Field>
+            <Field label={form.asset === 'option' ? 'CONTRACTS' : 'SHARES'}>
+              <input value={form.qty} onChange={e => update('qty', e.target.value)} inputMode="numeric" />
+            </Field>
+            <Field label="TYPE">
+              <select value={form.type} onChange={e => update('type', e.target.value)}>
+                <option value="market">Market</option>
+                <option value="limit">Limit</option>
+              </select>
+            </Field>
+            {form.type === 'limit' && (
+              <Field label="LIMIT PRICE">
+                <input value={form.limit_price} onChange={e => update('limit_price', e.target.value)} inputMode="decimal" />
+              </Field>
+            )}
+            {form.asset === 'stock' && form.intent === 'open' && (
+              <>
+                <Field label="STOP-LOSS (required)">
+                  <input value={form.stop_loss} onChange={e => update('stop_loss', e.target.value)} inputMode="decimal" />
+                </Field>
+                <Field label="TAKE-PROFIT (optional)">
+                  <input value={form.take_profit} onChange={e => update('take_profit', e.target.value)} inputMode="decimal" />
+                </Field>
+              </>
+            )}
+          </div>
+
+          <div className="tr-actions">
+            {form.asset === 'stock' && form.intent === 'open' && (
+              <button type="button" className="ghost-btn" onClick={suggest} disabled={!form.symbol.trim()}>
+                SUGGEST STOP &amp; SIZE (ATR)
+              </button>
+            )}
+            <button type="button" className="ghost-btn" onClick={check} disabled={busy || !form.symbol.trim()}>
+              CHECK ORDER
+            </button>
+          </div>
+
+          {preview && (
+            <div className="tr-preview">
+              <div className={`health-banner ${preview.ok ? 'green' : 'red'}`}>
+                {preview.ok ? <CircleCheck size={16} /> : <TriangleAlert size={16} />}
+                <b>{preview.ok ? 'Passes risk checks' : 'Blocked by risk checks'}</b>
+              </div>
+              {preview.reasons.map(text => <div key={text} className="sec-row"><span className="red">{text}</span></div>)}
+              {preview.warnings.map(text => <div key={text} className="sec-row"><span className="amber">{text}</span></div>)}
+              <div className="sec-rows">
+                {preview.estimate.notional != null && <div className="sec-row"><span>Order value</span><b>{money(preview.estimate.notional)}</b></div>}
+                {preview.estimate.risk_dollars != null && (
+                  <div className="sec-row"><span>Risk at stop</span>
+                    <b>{money(preview.estimate.risk_dollars)} ({num(preview.estimate.risk_pct)}% of equity)</b></div>
+                )}
+                {preview.estimate.max_qty_by_risk != null && <div className="sec-row"><span>Max size at this stop</span><b>{preview.estimate.max_qty_by_risk}</b></div>}
+              </div>
+
+              {preview.ok && live && (
+                <Field label='TYPE "LIVE" TO SEND A REAL ORDER'>
+                  <input value={confirm} onChange={e => setConfirm(e.target.value)} spellCheck="false" />
+                </Field>
+              )}
+              {preview.ok && (
+                <button type="button" className={`ghost-btn ${live ? 'danger' : ''}`} onClick={submit}
+                  disabled={busy || (live && confirm !== 'LIVE')}>
+                  {live ? 'SEND LIVE ORDER' : 'SUBMIT ORDER'}
+                </button>
+              )}
+            </div>
+          )}
+        </article>
+
+        <article className="panel">
+          <div className="panel-head">
+            <div><span className="eyebrow">OPEN</span><h3>Positions</h3></div>
+            <span className="muted">{positions.length}</span>
+          </div>
+          <Table
+            empty="No open positions."
+            rows={positions.map(p => ({ ...p, key: p.symbol }))}
+            columns={[
+              { label: 'SYMBOL', w: '1.5fr', render: p => <b>{p.symbol}</b> },
+              { label: 'QTY', w: '.7fr', render: p => p.qty },
+              { label: 'AVG', render: p => num(p.avg_price) },
+              { label: 'P/L', cls: p => tone(p.unrealized_pl), render: p => money(p.unrealized_pl) },
+              { label: '', w: '70px', render: p => (
+                <button type="button" className="ghost-btn danger"
+                  onClick={() => run(() => post(`/api/trading/positions/${encodeURIComponent(p.symbol)}/close`), `Closing ${p.symbol}.`)}>
+                  CLOSE
+                </button>
+              ) }
+            ]}
+          />
+        </article>
+      </div>
+
+      <article className="panel">
+        <div className="panel-head">
+          <div><span className="eyebrow">LEDGER</span><h3>Recent orders</h3></div>
+        </div>
+        <Table
+          empty="No orders yet."
+          rows={(status?.orders ?? []).map(o => ({ ...o, key: o.id }))}
+          columns={[
+            { label: 'WHEN', w: '1.3fr', render: o => new Date(o.created_at).toLocaleString() },
+            { label: 'BROKER', w: '1fr', render: o => o.broker },
+            { label: 'ORDER', w: '1.6fr', render: o => `${o.source} ${o.side} ${o.qty} ${o.symbol}` },
+            { label: 'STATUS', w: '1fr', cls: o => (o.status === 'rejected' || o.status === 'UNPROTECTED' ? 'red' : ''), render: o => o.status },
+            { label: 'NOTE', w: '2fr', render: o => o.message || '' }
+          ]}
+        />
+      </article>
+    </>
+  )
+}
+
+/* ------------------------------------------------------------------ AUTO */
+
+function Auto({ status, run, refresh }) {
+  const auto = status?.auto
+  const [config, setConfig] = useState(null)
+  const [symbols, setSymbols] = useState('')
+  const [plans, setPlans] = useState(null)
+  const [log, setLog] = useState([])
+  const [authorized, setAuthorized] = useState(false)
+  const [confirm, setConfirm] = useState('')
+  const live = status?.mode === 'alpaca_live'
+
+  useEffect(() => {
+    if (auto?.config && !config) {
+      setConfig(auto.config)
+      setSymbols(auto.config.symbols.join(', '))
+    }
+  }, [auto, config])
+
+  useEffect(() => {
+    api('/api/trading/auto').then(data => setLog(data.log)).catch(() => {})
+  }, [status])
+
+  if (!config) return <div className="sec-empty">Loading...</div>
+
+  const setParam = (key, value) =>
+    setConfig(prev => ({ ...prev, params: { ...prev.params, [key]: Number(value) } }))
+
+  function save() {
+    return run(() => put('/api/trading/auto/config', {
+      strategy: config.strategy, params: config.params, allow_short: config.allow_short,
+      symbols: symbols.split(/[ ,]+/).filter(Boolean), atr_mult: Number(config.atr_mult),
+      reward_risk: Number(config.reward_risk)
+    }), 'Auto-trader configuration saved.')
+  }
+
+  async function preview() {
+    try {
+      setPlans((await api('/api/trading/auto/preview')).plans)
+    } catch (err) {
+      setPlans([{ symbol: '—', action: 'error', reason: err.message }])
+    }
+  }
+
+  const enabled = auto.enabled
+
+  return (
+    <div className="monitor-grid">
+      <article className="panel">
+        <div className="panel-head">
+          <div><span className="eyebrow"><Bot size={11} /> AUTO-TRADER</span><h3>Strategy</h3></div>
+          <span className={`tr-pill ${enabled ? 'amber' : ''}`}>{enabled ? 'ON' : 'OFF'}</span>
+        </div>
+
+        <div className="tr-form">
+          <Field label="STRATEGY">
+            <select value={config.strategy} disabled={enabled}
+              onChange={e => setConfig(prev => ({ ...prev, strategy: e.target.value,
+                params: e.target.value === 'sma_cross' ? { fast: 20, slow: 50 } : { period: 14, low: 30, high: 70 } }))}>
+              <option value="sma_cross">SMA crossover</option>
+              <option value="rsi_reversion">RSI mean reversion</option>
+            </select>
+          </Field>
+          {Object.keys(config.params).map(key => (
+            <Field key={key} label={key.toUpperCase()}>
+              <input value={config.params[key]} disabled={enabled} onChange={e => setParam(key, e.target.value)} inputMode="numeric" />
+            </Field>
+          ))}
+          <Field label="SYMBOLS (max 10)">
+            <input value={symbols} disabled={enabled} onChange={e => setSymbols(e.target.value)} spellCheck="false" />
+          </Field>
+          <Field label="STOP = ATR ×">
+            <input value={config.atr_mult} disabled={enabled} onChange={e => setConfig(prev => ({ ...prev, atr_mult: e.target.value }))} />
+          </Field>
+          <Field label="TARGET = RISK ×">
+            <input value={config.reward_risk} disabled={enabled} onChange={e => setConfig(prev => ({ ...prev, reward_risk: e.target.value }))} />
+          </Field>
+          <label className="authorize">
+            <input type="checkbox" checked={config.allow_short} disabled={enabled}
+              onChange={e => setConfig(prev => ({ ...prev, allow_short: e.target.checked }))} />
+            <span><b>Allow shorts</b><small>Also needs shorting enabled in RISK &amp; MODE.</small></span>
+          </label>
+        </div>
+
+        <div className="tr-actions">
+          <button type="button" className="ghost-btn" onClick={save} disabled={enabled}>SAVE</button>
+          <button type="button" className="ghost-btn" onClick={preview}>DRY RUN (NO ORDERS)</button>
+        </div>
+
+        <p className="muted tr-note">
+          Checks once a minute during market hours (after 9:45 New York), acts on completed daily bars, and takes at most one
+          action per symbol per day. Every order goes through the same risk limits and needs a stop. It manages the symbols
+          listed here, so do not trade them by hand. It turns itself off when the kill switch engages, the mode changes,
+          or the server restarts. Run a backtest first; it is not evidence of future results.
+        </p>
+
+        {!enabled ? (
+          <>
+            <label className="authorize">
+              <input type="checkbox" checked={authorized} onChange={e => setAuthorized(e.target.checked)} />
+              <span><b>I authorize NEXUS to place orders automatically on {MODE_LABEL[status?.mode ?? 'sim']}</b></span>
+            </label>
+            {live && (
+              <Field label='TYPE "AUTO LIVE"'>
+                <input value={confirm} onChange={e => setConfirm(e.target.value)} spellCheck="false" />
+              </Field>
+            )}
+            <button type="button" className={`ghost-btn ${live ? 'danger' : ''}`}
+              disabled={!authorized || (live && confirm !== 'AUTO LIVE')}
+              onClick={() => run(() => post('/api/trading/auto/enable', { authorized, confirm }), 'Auto-trading enabled.')}>
+              <Play size={12} /> ENABLE AUTO-TRADING
+            </button>
+          </>
+        ) : (
+          <button type="button" className="ghost-btn danger"
+            onClick={() => run(() => post('/api/trading/auto/disable'), 'Auto-trading disabled.')}>
+            <Square size={12} /> DISABLE AUTO-TRADING
+          </button>
+        )}
+      </article>
+
+      <article className="panel">
+        <div className="panel-head">
+          <div><span className="eyebrow">WHAT IT WOULD DO</span><h3>Dry run</h3></div>
+        </div>
+        {!plans ? <div className="sec-empty">Press DRY RUN to see today's plan without placing orders.</div> : (
+          <Table
+            empty="No symbols configured."
+            rows={plans.map(p => ({ ...p, key: p.symbol }))}
+            columns={[
+              { label: 'SYMBOL', w: '.8fr', render: p => <b>{p.symbol}</b> },
+              { label: 'ACTION', w: '1fr', cls: p => (p.action === 'error' ? 'red' : ''), render: p => p.action },
+              { label: 'WHY', w: '2fr', render: p => p.reason }
+            ]}
+          />
+        )}
+
+        <div className="panel-head" style={{ marginTop: 14 }}>
+          <div><span className="eyebrow">HISTORY</span><h3>Auto-trader log</h3></div>
+          <button type="button" className="ghost-btn" onClick={refresh}><RefreshCw size={12} /></button>
+        </div>
+        <Table
+          empty="No automatic actions yet."
+          rows={log.map(l => ({ ...l, key: `${l.symbol}${l.day}${l.broker}` }))}
+          columns={[
+            { label: 'DAY', w: '.9fr', render: l => l.day },
+            { label: 'SYMBOL', w: '.7fr', render: l => l.symbol },
+            { label: 'ACTION', w: '.8fr', cls: l => (['error', 'rejected'].includes(l.action) ? 'red' : ''), render: l => l.action },
+            { label: 'DETAIL', w: '2fr', render: l => l.detail }
+          ]}
+        />
+      </article>
+    </div>
+  )
+}
+
+/* -------------------------------------------------------------- BACKTEST */
+
+function Backtest() {
+  const [form, setForm] = useState({ strategy: 'sma_cross', fast: 20, slow: 50, period: 14, low: 30, high: 70,
+    symbols: 'SPY, AAPL, MSFT, QQQ', range: '5y', allow_short: false, cost_pct: 0.3 })
+  const [result, setResult] = useState(null)
+  const [error, setError] = useState(null)
+  const [busy, setBusy] = useState(false)
+
+  async function go() {
+    setBusy(true)
+    setError(null)
+    setResult(null)
+    const params = form.strategy === 'sma_cross'
+      ? { fast: Number(form.fast), slow: Number(form.slow) }
+      : { period: Number(form.period), low: Number(form.low), high: Number(form.high) }
+
+    try {
+      setResult(await post('/api/trading/backtest', {
+        strategy: form.strategy, params, symbols: form.symbols.split(/[ ,]+/).filter(Boolean).map(s => s.toUpperCase()),
+        range: form.range, allow_short: form.allow_short, cost_pct: Number(form.cost_pct)
+      }))
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const set = (key, value) => setForm(prev => ({ ...prev, [key]: value }))
+  const verdictClass = result?.verdict === 'No edge' ? 'red' : result?.verdict === 'Inconclusive' ? 'amber' : 'green'
+
+  return (
+    <>
+      <article className="panel">
+        <div className="panel-head">
+          <div><span className="eyebrow">VALIDATION</span><h3>Backtest</h3></div>
+        </div>
+        <div className="tr-form">
+          <Field label="STRATEGY">
+            <select value={form.strategy} onChange={e => set('strategy', e.target.value)}>
+              <option value="sma_cross">SMA crossover</option>
+              <option value="rsi_reversion">RSI mean reversion</option>
+            </select>
+          </Field>
+          {form.strategy === 'sma_cross' ? (
+            <>
+              <Field label="FAST"><input value={form.fast} onChange={e => set('fast', e.target.value)} /></Field>
+              <Field label="SLOW"><input value={form.slow} onChange={e => set('slow', e.target.value)} /></Field>
+            </>
+          ) : (
+            <>
+              <Field label="PERIOD"><input value={form.period} onChange={e => set('period', e.target.value)} /></Field>
+              <Field label="BUY BELOW"><input value={form.low} onChange={e => set('low', e.target.value)} /></Field>
+              <Field label="SHORT ABOVE"><input value={form.high} onChange={e => set('high', e.target.value)} /></Field>
+            </>
+          )}
+          <Field label="SYMBOLS (2+ recommended)">
+            <input value={form.symbols} onChange={e => set('symbols', e.target.value)} spellCheck="false" />
+          </Field>
+          <Field label="HISTORY">
+            <select value={form.range} onChange={e => set('range', e.target.value)}>
+              {['1y', '2y', '5y', '10y'].map(r => <option key={r} value={r}>{r}</option>)}
+            </select>
+          </Field>
+          <Field label="COST, ROUND TRIP %">
+            <input value={form.cost_pct} onChange={e => set('cost_pct', e.target.value)} />
+          </Field>
+          <label className="authorize">
+            <input type="checkbox" checked={form.allow_short} onChange={e => set('allow_short', e.target.checked)} />
+            <span><b>Allow shorts</b></span>
+          </label>
+        </div>
+        <div className="tr-actions">
+          <button type="button" className="ghost-btn" onClick={go} disabled={busy}>
+            <Play size={12} /> {busy ? 'RUNNING...' : 'RUN BACKTEST'}
+          </button>
+        </div>
+        {error && <div className="health-banner red sec-gap"><TriangleAlert size={16} /> <span>{error}</span></div>}
+      </article>
+
+      {result && (
+        <>
+          <div className={`health-banner ${verdictClass}`}>
+            <ShieldAlert size={16} /> <b>Verdict: {result.verdict}</b> <span>{result.reason}</span>
+          </div>
+
+          <article className="panel">
+            <div className="panel-head"><div><span className="eyebrow">CHECKS</span><h3>What was tested</h3></div></div>
+            <Table
+              empty=""
+              rows={result.checks.map(c => ({ ...c, key: c.check }))}
+              columns={[
+                { label: 'CHECK', w: '2fr', render: c => c.check },
+                { label: 'RESULT', w: '.8fr', cls: c => (c.result === 'pass' ? 'green' : c.result === 'fail' ? 'red' : 'muted'), render: c => c.result.toUpperCase() },
+                { label: 'NOTE', w: '3fr', render: c => c.note }
+              ]}
+            />
+          </article>
+
+          <article className="panel">
+            <div className="panel-head">
+              <div><span className="eyebrow">PER SYMBOL</span><h3>In-sample vs out-of-sample (last 30%)</h3></div>
+              <span className="muted">PF = profit factor</span>
+            </div>
+            <Table
+              empty=""
+              rows={result.symbols.map(s => ({ ...s, key: s.symbol }))}
+              columns={[
+                { label: 'SYMBOL', w: '.8fr', render: s => <b>{s.symbol}</b> },
+                { label: 'IN-SAMPLE', w: '1.6fr', render: s => `${num(s.in_sample.total_return_pct)}% · PF ${s.in_sample.profit_factor ?? '—'} · ${s.in_sample.trades} trades` },
+                { label: 'OUT-OF-SAMPLE', w: '1.8fr', cls: s => tone(s.out_of_sample.total_return_pct), render: s => `${num(s.out_of_sample.total_return_pct)}% · PF ${s.out_of_sample.profit_factor ?? '—'} · ${s.out_of_sample.trades} trades · DD ${num(s.out_of_sample.max_drawdown_pct, 1)}%` },
+                { label: 'BUY & HOLD', w: '1fr', render: s => `${num(s.buy_hold_oos_pct)}%` }
+              ]}
+            />
+            <p className="muted tr-note">{result.note}</p>
+          </article>
+        </>
+      )}
+    </>
+  )
+}
+
+/* ------------------------------------------------------------- RISK/MODE */
+
+const LIMIT_FIELDS = [
+  ['max_position_pct', 'Max position, % of equity'],
+  ['risk_per_trade_pct', 'Max risk per trade, % of equity'],
+  ['daily_loss_pct', 'Daily loss limit, % (kills trading)'],
+  ['max_open_positions', 'Max open positions'],
+  ['max_order_notional', 'Max order value, $'],
+  ['max_orders_per_day', 'Max new orders per day'],
+  ['max_option_premium_pct', 'Max option premium, % of equity']
+]
+
+function RiskMode({ status, run }) {
+  const [limits, setLimits] = useState(null)
+  const [mode, setMode] = useState('sim')
+  const [modeConfirm, setModeConfirm] = useState('')
+  const [release, setRelease] = useState('')
+  const [flat, setFlat] = useState('')
+  const [test, setTest] = useState(null)
+  const [testing, setTesting] = useState(false)
+
+  async function testConnection() {
+    setTesting(true)
+    setTest(null)
+
+    try {
+      setTest({ ok: true, ...(await post('/api/trading/test-connection', { mode })) })
+    } catch (err) {
+      setTest({ ok: false, message: err.message })
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  useEffect(() => {
+    if (status?.limits && !limits) setLimits(status.limits)
+  }, [status, limits])
+
+  useEffect(() => {
+    if (status?.mode) setMode(status.mode)
+  }, [status?.mode])
+
+  if (!limits || !status) return <div className="sec-empty">Loading...</div>
+
+  const save = () => run(() => put('/api/trading/limits', Object.fromEntries(
+    Object.entries(limits).map(([key, value]) => [key, typeof value === 'boolean' ? value : Number(value)])
+  )), 'Limits saved.')
+
+  return (
+    <>
+      <div className="monitor-grid">
+        <article className="panel">
+          <div className="panel-head"><div><span className="eyebrow">BROKER</span><h3>Mode</h3></div></div>
+          <Field label="TRADING MODE">
+            <select value={mode} onChange={e => setMode(e.target.value)}>
+              {Object.entries(MODE_LABEL).map(([key, label]) => (
+                <option key={key} value={key} disabled={!status.modes[key].available}>{label}</option>
+              ))}
+            </select>
+          </Field>
+          <div className="sec-rows">
+            {Object.entries(status.modes).map(([key, info]) => (
+              <div className="sec-row" key={key}>
+                <span>{MODE_LABEL[key]}</span>
+                <b className={info.available ? 'green' : 'muted'} title={info.note}>{info.available ? 'READY' : 'NOT SET UP'}</b>
+              </div>
+            ))}
+          </div>
+          {!status.modes[mode].available && <p className="muted tr-note">{status.modes[mode].note}</p>}
+          {mode === 'alpaca_live' && (
+            <Field label='TYPE "ENABLE LIVE TRADING"'>
+              <input value={modeConfirm} onChange={e => setModeConfirm(e.target.value)} spellCheck="false" />
+            </Field>
+          )}
+          <button type="button" className={`ghost-btn ${mode === 'alpaca_live' ? 'danger' : ''}`}
+            disabled={mode === status.mode || !status.modes[mode].available}
+            onClick={() => run(() => post('/api/trading/mode', { mode, confirm: modeConfirm }), 'Mode changed.')}>
+            SWITCH MODE
+          </button>
+          <button type="button" className="ghost-btn" disabled={testing}
+            onClick={testConnection}>
+            {testing ? 'TESTING...' : `TEST ${MODE_LABEL[mode]} CONNECTION`}
+          </button>
+          {test && (
+            <p className={test.ok ? 'muted tr-note' : 'red tr-note'}>
+              {test.ok
+                ? `${test.detail} Equity $${Number(test.equity).toLocaleString(undefined, { maximumFractionDigits: 2 })} · market ${test.market_open == null ? 'unknown' : test.market_open ? 'open' : 'closed'}${test.blocked ? ' · ACCOUNT BLOCKED' : ''}`
+                : test.message}
+            </p>
+          )}
+          <p className="muted tr-note">
+            Broker keys go in backend/.env, never in this window. Use trading-only keys, never ones with withdrawal rights.
+            Start with the simulator, then Alpaca paper. The mode always returns to the simulator on restart.
+          </p>
+        </article>
+
+        <article className="panel">
+          <div className="panel-head"><div><span className="eyebrow">SAFETY</span><h3>Kill switch &amp; flatten</h3></div></div>
+          <div className="sec-rows">
+            <div className="sec-row">
+              <span>Kill switch</span>
+              <b className={status.kill.engaged ? 'red' : 'green'}>{status.kill.engaged ? 'ENGAGED' : 'OFF'}</b>
+            </div>
+            {status.kill.engaged && <div className="sec-row"><span>{status.kill.reason}</span></div>}
+          </div>
+          {status.kill.engaged && (
+            <>
+              <Field label='TYPE "RELEASE"'>
+                <input value={release} onChange={e => setRelease(e.target.value)} spellCheck="false" />
+              </Field>
+              <button type="button" className="ghost-btn" disabled={release !== 'RELEASE'}
+                onClick={() => run(() => post('/api/trading/kill', { engaged: false, confirm: release }), 'Kill switch released.')}>
+                RELEASE KILL SWITCH
+              </button>
+            </>
+          )}
+          <Field label='FLATTEN ALL: TYPE "FLATTEN"'>
+            <input value={flat} onChange={e => setFlat(e.target.value)} spellCheck="false" />
+          </Field>
+          <button type="button" className="ghost-btn danger" disabled={flat !== 'FLATTEN'}
+            onClick={() => run(() => post('/api/trading/flatten'), 'Flatten sent. Kill switch engaged.')}>
+            CLOSE EVERYTHING &amp; STOP
+          </button>
+        </article>
+      </div>
+
+      <article className="panel">
+        <div className="panel-head"><div><span className="eyebrow">RISK ENGINE</span><h3>Limits (checked on every order)</h3></div></div>
+        <div className="tr-form">
+          {LIMIT_FIELDS.map(([key, label]) => (
+            <Field key={key} label={`${label.toUpperCase()}${status.ceilings[key] ? ` (max ${status.ceilings[key]})` : ''}`}>
+              <input value={limits[key]} onChange={e => setLimits(prev => ({ ...prev, [key]: e.target.value }))} inputMode="decimal" />
+            </Field>
+          ))}
+          <label className="authorize">
+            <input type="checkbox" checked={limits.allow_short} onChange={e => setLimits(prev => ({ ...prev, allow_short: e.target.checked }))} />
+            <span><b>Allow shorting</b><small>Losses on a short are not capped by the price. The stop is your protection.</small></span>
+          </label>
+          <label className="authorize">
+            <input type="checkbox" checked={limits.allow_options} onChange={e => setLimits(prev => ({ ...prev, allow_options: e.target.checked }))} />
+            <span><b>Allow options (long calls/puts only)</b><small>The whole premium can go to zero. Selling options is always blocked.</small></span>
+          </label>
+        </div>
+        <div className="tr-actions"><button type="button" className="ghost-btn" onClick={save}>SAVE LIMITS</button></div>
+      </article>
+
+      <article className="panel">
+        <div className="panel-head"><div><span className="eyebrow">AUDIT</span><h3>Events</h3></div></div>
+        <Table
+          empty="No events."
+          rows={status.events.map(e => ({ ...e, key: e.id }))}
+          columns={[
+            { label: 'WHEN', w: '1.2fr', render: e => new Date(e.created_at).toLocaleString() },
+            { label: 'LEVEL', w: '.7fr', cls: e => (e.level === 'critical' ? 'red' : e.level === 'warning' ? 'amber' : ''), render: e => e.level.toUpperCase() },
+            { label: 'MESSAGE', w: '4fr', render: e => e.message }
+          ]}
+        />
+      </article>
+    </>
+  )
+}

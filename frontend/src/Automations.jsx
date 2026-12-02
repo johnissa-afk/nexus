@@ -1,0 +1,1237 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  Activity, CircleCheck, Clock3, FileText, Pencil, Play, Plus, RefreshCw,
+  ShieldCheck, Sparkles, Square, Trash2, TriangleAlert, Workflow
+} from 'lucide-react'
+
+const POLL_MS = 15000
+
+const ACTION_LABELS = {
+  monitor_report: 'System report',
+  chat: 'AI prompt',
+  security_scan: 'Security scan',
+  qa_scan: 'QA scan',
+  backup: 'Local backup',
+  trading_digest: 'Trading digest'
+}
+
+const ACTION_OPTIONS = [
+  { value: 'monitor_report', label: 'System report · local telemetry' },
+  { value: 'chat', label: 'AI prompt · ask JARVIS' },
+  { value: 'security_scan', label: 'Security scan · devices & ports' },
+  { value: 'qa_scan', label: 'QA scan · authorized website' },
+  { value: 'backup', label: 'Local backup · database snapshot' },
+  { value: 'trading_digest', label: 'Trading digest · account summary' }
+]
+
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6]
+
+const INTERVALS = [
+  { label: '15 min', value: 15 },
+  { label: '1 hour', value: 60 },
+  { label: '6 hours', value: 360 },
+  { label: '1 day', value: 1440 }
+]
+
+function parseDate(value) {
+  if (!value) return null
+
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function formatWhen(value) {
+  const date = parseDate(value)
+
+  if (!date) return '—'
+
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  })
+}
+
+function formatRelative(value) {
+  const date = parseDate(value)
+
+  if (!date) return '—'
+
+  const seconds = Math.round((date.getTime() - Date.now()) / 1000)
+  const past = seconds < 0
+  const abs = Math.abs(seconds)
+
+  let text
+
+  if (abs < 60) text = `${abs}s`
+  else if (abs < 3600) text = `${Math.round(abs / 60)}m`
+  else if (abs < 86400) text = `${Math.round(abs / 3600)}h`
+  else text = `${Math.round(abs / 86400)}d`
+
+  return past ? `${text} ago` : `in ${text}`
+}
+
+function formatInterval(minutes) {
+  if (minutes % 1440 === 0) return `${minutes / 1440}d`
+  if (minutes % 60 === 0) return `${minutes / 60}h`
+  return `${minutes}m`
+}
+
+function toInputValue(date) {
+  const pad = value => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function defaultRunAt() {
+  const date = new Date()
+  date.setDate(date.getDate() + 1)
+  date.setHours(9, 0, 0, 0)
+  return toInputValue(date)
+}
+
+function formatSchedule(automation) {
+  if (automation.schedule_type === 'once') {
+    const when = parseDate(automation.run_at)
+    const label = when
+      ? when.toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      })
+      : 'no time set'
+
+    return `once on ${label}`
+  }
+
+  if (automation.schedule_type !== 'time') {
+    return `every ${formatInterval(automation.interval_minutes)}`
+  }
+
+  const days = (automation.days_of_week || '0,1,2,3,4,5,6').split(',').map(Number)
+  const label = days.length === 7 ? 'daily'
+    : days.join() === '0,1,2,3,4' ? 'Mon–Fri'
+      : days.map(day => WEEKDAYS[day]).join(', ')
+
+  return `${label} at ${automation.time_of_day}`
+}
+
+function statusOf(automation) {
+  if (!automation.authorized) return 'draft'
+
+  if (
+    automation.schedule_type === 'once' &&
+    !automation.enabled &&
+    automation.last_status === 'success'
+  ) {
+    const runAt = parseDate(automation.run_at)
+
+    if (!runAt || runAt.getTime() <= Date.now()) {
+      return 'done'
+    }
+  }
+
+  return automation.enabled ? 'active' : 'paused'
+}
+
+function lastRunTone(status) {
+  if (status === 'success') return 'green'
+  if (status === 'error') return 'red'
+  if (status === 'running' || status === 'skipped') return 'amber'
+  return 'muted'
+}
+
+export default function Automations() {
+  const [automations, setAutomations] = useState([])
+  const [stats, setStats] = useState(null)
+  const [engineEnabled, setEngineEnabled] = useState(true)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(null)
+  const [actionError, setActionError] = useState(null)
+  const [busy, setBusy] = useState({})
+  const [openRuns, setOpenRuns] = useState({})
+  const [runs, setRuns] = useState({})
+  const [editingId, setEditingId] = useState(null)
+  const [editForm, setEditForm] = useState(null)
+  const [editError, setEditError] = useState(null)
+  const [form, setForm] = useState({
+    name: '',
+    action: 'monitor_report',
+    provider: 'ollama',
+    prompt: '',
+    target: '',
+    interval_minutes: 60,
+    schedule_type: 'interval',
+    time_of_day: '08:00',
+    days_of_week: ALL_DAYS,
+    run_at: defaultRunAt(),
+    authorized: false
+  })
+  const [timezone, setTimezone] = useState('')
+  const inFlight = useRef(false)
+
+  const load = useCallback(async ({ quiet = false } = {}) => {
+    if (inFlight.current) return
+
+    inFlight.current = true
+
+    try {
+      const response = await fetch('/api/automations')
+      const payload = await response.json()
+
+      if (!response.ok) {
+        throw new Error(payload.detail || 'Could not load automations.')
+      }
+
+      setAutomations(payload.automations)
+      setStats(payload.stats)
+      setEngineEnabled(payload.engine_enabled)
+      setTimezone(payload.timezone || '')
+      setLoadError(null)
+    } catch (err) {
+      setLoadError(err.message)
+    } finally {
+      setLoading(false)
+      inFlight.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  useEffect(() => {
+    const timer = setInterval(() => load({ quiet: true }), POLL_MS)
+    return () => clearInterval(timer)
+  }, [load])
+
+  const setBusyFor = (id, value) => {
+    setBusy(prev => ({ ...prev, [id]: value }))
+  }
+
+  const createAutomation = async event => {
+    event.preventDefault()
+
+    const name = form.name.trim()
+    const prompt = form.prompt.trim()
+
+    if (!name) {
+      setActionError('Give the automation a name.')
+      return
+    }
+
+    if (form.action === 'chat' && !prompt) {
+      setActionError('A chat automation needs a prompt.')
+      return
+    }
+
+    if (form.action === 'qa_scan' && !form.target.trim()) {
+      setActionError('A QA scan automation needs a target URL.')
+      return
+    }
+
+    if (form.schedule_type === 'time' && !form.time_of_day) {
+      setActionError('Pick a time of day.')
+      return
+    }
+
+    if (form.schedule_type === 'time' && form.days_of_week.length === 0) {
+      setActionError('Pick at least one weekday.')
+      return
+    }
+
+    if (form.schedule_type === 'once' && !form.run_at) {
+      setActionError('Pick the date and time for the one-off run.')
+      return
+    }
+
+    setActionError(null)
+    setBusyFor('create', true)
+
+    try {
+      const response = await fetch('/api/automations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          action: form.action,
+          prompt: form.action === 'chat' ? prompt : '',
+          target: form.action === 'qa_scan' ? form.target.trim() : '',
+          provider: form.provider,
+          interval_minutes: Number(form.interval_minutes) || 60,
+          schedule_type: form.schedule_type,
+          time_of_day: form.schedule_type === 'time' ? form.time_of_day : null,
+          days_of_week: form.days_of_week,
+          run_at: form.schedule_type === 'once' ? form.run_at : null,
+          authorized: form.authorized,
+          enabled: form.authorized
+        })
+      })
+      const payload = await response.json()
+
+      if (!response.ok) {
+        throw new Error(payload.detail || 'Could not create the automation.')
+      }
+
+      setForm({
+        name: '',
+        action: 'monitor_report',
+        provider: 'ollama',
+        prompt: '',
+        target: '',
+        interval_minutes: 60,
+        schedule_type: 'interval',
+        time_of_day: '08:00',
+        days_of_week: ALL_DAYS,
+        run_at: defaultRunAt(),
+        authorized: false
+      })
+      await load({ quiet: true })
+    } catch (err) {
+      setActionError(err.message)
+    } finally {
+      setBusyFor('create', false)
+    }
+  }
+
+  const patchAutomation = async (id, changes) => {
+    setActionError(null)
+    setBusyFor(id, true)
+
+    try {
+      const response = await fetch(`/api/automations/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(changes)
+      })
+      const payload = await response.json()
+
+      if (!response.ok) {
+        throw new Error(payload.detail || 'Could not update the automation.')
+      }
+
+      await load({ quiet: true })
+    } catch (err) {
+      setActionError(err.message)
+    } finally {
+      setBusyFor(id, false)
+    }
+  }
+
+  const deleteAutomation = async id => {
+    setActionError(null)
+    setBusyFor(id, true)
+
+    try {
+      const response = await fetch(`/api/automations/${id}`, {
+        method: 'DELETE'
+      })
+
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}))
+        throw new Error(payload.detail || 'Could not delete the automation.')
+      }
+
+      await load({ quiet: true })
+    } catch (err) {
+      setActionError(err.message)
+    } finally {
+      setBusyFor(id, false)
+    }
+  }
+
+  const runNow = async id => {
+    setActionError(null)
+    setBusyFor(id, true)
+
+    try {
+      const response = await fetch(`/api/automations/${id}/run`, {
+        method: 'POST'
+      })
+      const payload = await response.json()
+
+      if (!response.ok) {
+        throw new Error(payload.detail || 'The automation could not run.')
+      }
+
+      await load({ quiet: true })
+
+      if (openRuns[id]) {
+        await loadRuns(id)
+      }
+    } catch (err) {
+      setActionError(err.message)
+    } finally {
+      setBusyFor(id, false)
+    }
+  }
+
+  const loadRuns = async id => {
+    try {
+      const response = await fetch(`/api/automations/${id}/runs?limit=10`)
+      const payload = await response.json()
+
+      if (!response.ok) {
+        throw new Error(payload.detail || 'Could not load run history.')
+      }
+
+      setRuns(prev => ({ ...prev, [id]: payload.runs }))
+    } catch (err) {
+      setActionError(err.message)
+    }
+  }
+
+  const toggleRuns = async id => {
+    const next = !openRuns[id]
+    setOpenRuns(prev => ({ ...prev, [id]: next }))
+
+    if (next) {
+      await loadRuns(id)
+    }
+  }
+
+  const startEdit = automation => {
+    setActionError(null)
+    setEditError(null)
+    setEditingId(automation.id)
+    setEditForm({
+      name: automation.name,
+      action: automation.action,
+      provider: automation.provider,
+      prompt: automation.prompt || '',
+      target: automation.target || '',
+      interval_minutes: automation.interval_minutes,
+      schedule_type: automation.schedule_type,
+      time_of_day: automation.time_of_day || '08:00',
+      days_of_week: (automation.days_of_week || '0,1,2,3,4,5,6')
+        .split(',')
+        .map(Number),
+      run_at: automation.run_at
+        ? toInputValue(new Date(automation.run_at))
+        : defaultRunAt(),
+      authorized: automation.authorized
+    })
+  }
+
+  const cancelEdit = () => {
+    setEditingId(null)
+    setEditForm(null)
+    setEditError(null)
+  }
+
+  const saveEdit = async (event, automation) => {
+    event.preventDefault()
+
+    const name = editForm.name.trim()
+    const prompt = editForm.prompt.trim()
+
+    if (!name) {
+      setEditError('Give the automation a name.')
+      return
+    }
+
+    if (editForm.action === 'chat' && !prompt) {
+      setEditError('A chat automation needs a prompt.')
+      return
+    }
+
+    if (editForm.action === 'qa_scan' && !editForm.target.trim()) {
+      setEditError('A QA scan automation needs a target URL.')
+      return
+    }
+
+    if (editForm.schedule_type === 'time' && !editForm.time_of_day) {
+      setEditError('Pick a time of day.')
+      return
+    }
+
+    if (editForm.schedule_type === 'time' && editForm.days_of_week.length === 0) {
+      setEditError('Pick at least one weekday.')
+      return
+    }
+
+    if (editForm.schedule_type === 'once' && !editForm.run_at) {
+      setEditError('Pick the date and time for the one-off run.')
+      return
+    }
+
+    setEditError(null)
+    setBusyFor(automation.id, true)
+
+    try {
+      const response = await fetch(`/api/automations/${automation.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          action: editForm.action,
+          prompt: editForm.action === 'chat' ? prompt : '',
+          target: editForm.action === 'qa_scan' ? editForm.target.trim() : '',
+          provider: editForm.provider,
+          interval_minutes: Number(editForm.interval_minutes) || 60,
+          schedule_type: editForm.schedule_type,
+          time_of_day: editForm.schedule_type === 'time' ? editForm.time_of_day : null,
+          days_of_week: editForm.days_of_week,
+          run_at: editForm.schedule_type === 'once' ? editForm.run_at : null,
+          authorized: editForm.authorized,
+          enabled: editForm.authorized && automation.enabled
+        })
+      })
+      const payload = await response.json()
+
+      if (!response.ok) {
+        throw new Error(payload.detail || 'Could not save the automation.')
+      }
+
+      cancelEdit()
+      await load({ quiet: true })
+    } catch (err) {
+      setEditError(err.message)
+    } finally {
+      setBusyFor(automation.id, false)
+    }
+  }
+
+  const activeCount = automations.filter(item => item.enabled).length
+
+  return (
+    <section className="automation">
+      <div className="monitor-head">
+        <div>
+          <div className="eyebrow">
+            <Workflow size={13} /> AUTHORIZED SCHEDULING
+          </div>
+          <h2>Automation</h2>
+          <p className="monitor-sub">
+            {automations.length} configured · {activeCount} running ·{' '}
+            every job needs explicit authorization
+          </p>
+        </div>
+
+        <div className="monitor-controls">
+          <span className={`engine-pill ${engineEnabled ? 'green' : 'red'}`}>
+            ENGINE {engineEnabled ? 'ON' : 'OFF'}
+          </span>
+          <button type="button" className="ghost-btn" onClick={() => load()}>
+            <RefreshCw size={12} /> REFRESH
+          </button>
+        </div>
+      </div>
+
+      {!engineEnabled && (
+        <div className="health-banner amber">
+          <TriangleAlert size={16} />
+          <b>Scheduler disabled</b>
+          <span>
+            AUTOMATIONS_ENABLED is off in the backend environment. Jobs are
+            saved but will not run until it is turned back on.
+          </span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="health-banner red">
+          <TriangleAlert size={16} />
+          <b>Action blocked</b>
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      <div className="automation-layout">
+        <form className="automation-form" onSubmit={createAutomation}>
+          <div className="automation-form-head">
+            <div>
+              <span className="eyebrow">NEW AUTOMATION</span>
+              <h3><Plus size={15} /> Schedule a task</h3>
+            </div>
+          </div>
+
+          <label htmlFor="automation-name">NAME</label>
+          <input
+            id="automation-name"
+            type="text"
+            value={form.name}
+            maxLength={80}
+            placeholder="Morning system report"
+            onChange={event =>
+              setForm(prev => ({ ...prev, name: event.target.value }))}
+          />
+
+          <label htmlFor="automation-action">ACTION</label>
+          <select
+            id="automation-action"
+            value={form.action}
+            onChange={event =>
+              setForm(prev => ({ ...prev, action: event.target.value }))}
+          >
+            {ACTION_OPTIONS.map(option => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+
+          {form.action === 'chat' && (
+            <>
+              <label htmlFor="automation-provider">AI ENGINE</label>
+              <select
+                id="automation-provider"
+                value={form.provider}
+                onChange={event =>
+                  setForm(prev => ({ ...prev, provider: event.target.value }))}
+              >
+                <option value="ollama">Ollama · Local</option>
+                <option value="gemini">Gemini · Cloud</option>
+                <option value="openai">OpenAI · Cloud</option>
+              </select>
+
+              <label htmlFor="automation-prompt">PROMPT</label>
+              <textarea
+                id="automation-prompt"
+                rows={3}
+                maxLength={4000}
+                value={form.prompt}
+                placeholder="Summarize the local system state in two sentences."
+                onChange={event =>
+                  setForm(prev => ({ ...prev, prompt: event.target.value }))}
+              />
+            </>
+          )}
+
+          {form.action === 'qa_scan' && (
+            <>
+              <label htmlFor="automation-target">TARGET URL</label>
+              <input
+                id="automation-target"
+                type="text"
+                maxLength={500}
+                value={form.target}
+                placeholder="https://your-site.example"
+                onChange={event =>
+                  setForm(prev => ({ ...prev, target: event.target.value }))}
+              />
+              <p className="muted">
+                Only scan a site you own or are authorized to test. QA scans
+                stay passive and never attack the target.
+              </p>
+            </>
+          )}
+
+          <label>SCHEDULE</label>
+          <div className="interval-presets">
+            <button
+              type="button"
+              className={form.schedule_type === 'interval' ? 'preset active' : 'preset'}
+              onClick={() => setForm(prev => ({ ...prev, schedule_type: 'interval' }))}
+            >
+              Every N minutes
+            </button>
+            <button
+              type="button"
+              className={form.schedule_type === 'time' ? 'preset active' : 'preset'}
+              onClick={() => setForm(prev => ({ ...prev, schedule_type: 'time' }))}
+            >
+              At a set time
+            </button>
+            <button
+              type="button"
+              className={form.schedule_type === 'once' ? 'preset active' : 'preset'}
+              onClick={() => setForm(prev => ({ ...prev, schedule_type: 'once' }))}
+            >
+              Once at a date &amp; time
+            </button>
+          </div>
+
+          {form.schedule_type === 'interval' ? (
+            <>
+              <div className="interval-row">
+                <input
+                  id="automation-interval"
+                  type="number"
+                  min="1"
+                  max="10080"
+                  value={form.interval_minutes}
+                  onChange={event =>
+                    setForm(prev => ({
+                      ...prev,
+                      interval_minutes: event.target.value
+                    }))}
+                />
+                <span className="muted">minutes</span>
+              </div>
+              <div className="interval-presets">
+                {INTERVALS.map(preset => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    className={
+                      Number(form.interval_minutes) === preset.value
+                        ? 'preset active'
+                        : 'preset'
+                    }
+                    onClick={() =>
+                      setForm(prev => ({
+                        ...prev,
+                        interval_minutes: preset.value
+                      }))}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </>
+          ) : form.schedule_type === 'time' ? (
+            <>
+              <div className="interval-row">
+                <input
+                  id="automation-time"
+                  type="time"
+                  value={form.time_of_day}
+                  onChange={event =>
+                    setForm(prev => ({ ...prev, time_of_day: event.target.value }))}
+                />
+                <span className="muted">{timezone ? `${timezone} (this PC's clock)` : "this PC's clock"}</span>
+              </div>
+              <div className="interval-presets">
+                {WEEKDAYS.map((label, day) => (
+                  <button
+                    key={label}
+                    type="button"
+                    className={form.days_of_week.includes(day) ? 'preset active' : 'preset'}
+                    onClick={() =>
+                      setForm(prev => ({
+                        ...prev,
+                        days_of_week: prev.days_of_week.includes(day)
+                          ? prev.days_of_week.filter(item => item !== day)
+                          : [...prev.days_of_week, day].sort()
+                      }))}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <p className="muted">
+                Runs within 15 minutes of the set time still fire; if NEXUS was off longer than that, the run is skipped and logged instead of running late.
+              </p>
+            </>
+          ) : (
+            <>
+              <div className="interval-row">
+                <input
+                  id="automation-run-at"
+                  type="datetime-local"
+                  value={form.run_at}
+                  min={toInputValue(new Date())}
+                  onChange={event =>
+                    setForm(prev => ({ ...prev, run_at: event.target.value }))}
+                />
+                <span className="muted">
+                  {timezone ? `${timezone} (this PC's clock)` : "this PC's clock"}
+                </span>
+              </div>
+              <p className="muted">
+                Fires once at this local time, then pauses itself. If NEXUS was
+                off for more than 15 minutes past the time, the job is skipped
+                and paused instead of running late.
+              </p>
+            </>
+          )}
+
+          <label className="authorize">
+            <input
+              type="checkbox"
+              checked={form.authorized}
+              onChange={event =>
+                setForm(prev => ({
+                  ...prev,
+                  authorized: event.target.checked
+                }))}
+            />
+            <span>
+              <b>I authorize this automation.</b>
+              <small>
+                It may run on its schedule and use the selected AI engine.
+                Leave unchecked to save it as a disabled draft.
+              </small>
+            </span>
+          </label>
+
+          <button
+            type="submit"
+            className="primary-btn"
+            disabled={busy.create}
+          >
+            <ShieldCheck size={14} />
+            {busy.create
+              ? 'SAVING...'
+              : form.authorized ? 'CREATE & ENABLE' : 'SAVE DRAFT'}
+          </button>
+
+          <p className="form-note">
+            Only allowlisted actions exist: system reports, AI prompts,
+            security scans, QA scans, local backups, and trading digests.
+            NEXUS cannot run shell commands or change files from here.
+          </p>
+        </form>
+
+        <div className="automation-list">
+          <div className="automation-list-head">
+            <span className="eyebrow">SCHEDULED JOBS</span>
+            {stats && (
+              <span className="muted">
+                {stats.enabled} ENABLED · {stats.runs}{' '}
+                RUN{stats.runs === 1 ? '' : 'S'} LOGGED
+              </span>
+            )}
+          </div>
+
+          {loading && (
+            <div className="monitor-loading">
+              <RefreshCw size={16} className="spin" /> Loading automations...
+            </div>
+          )}
+
+          {loadError && (
+            <div className="monitor-loading red">
+              <TriangleAlert size={16} /> {loadError}
+            </div>
+          )}
+
+          {!loading && !loadError && automations.length === 0 && (
+            <div className="automation-empty">
+              <Sparkles size={18} />
+              <p>Nothing scheduled yet.</p>
+              <small>
+                Create one on the left. Drafts stay disabled until you
+                authorize them.
+              </small>
+            </div>
+          )}
+
+          {automations.map(automation => {
+            const status = statusOf(automation)
+            const isBusy = Boolean(busy[automation.id])
+            const runLog = runs[automation.id]
+
+            return (
+              <article
+                key={automation.id}
+                className={`automation-card status-${status}`}
+              >
+                {editingId === automation.id && editForm ? (
+                  <form
+                    className="automation-form automation-edit"
+                    onSubmit={event => saveEdit(event, automation)}
+                  >
+                    <div className="automation-form-head">
+                      <div>
+                        <span className="eyebrow">
+                          <Pencil size={11} /> EDIT AUTOMATION
+                        </span>
+                        <h3>{automation.name}</h3>
+                      </div>
+                    </div>
+
+                    <label htmlFor={`edit-name-${automation.id}`}>NAME</label>
+                    <input
+                      id={`edit-name-${automation.id}`}
+                      type="text"
+                      value={editForm.name}
+                      maxLength={80}
+                      onChange={event =>
+                        setEditForm(prev => ({
+                          ...prev,
+                          name: event.target.value
+                        }))}
+                    />
+
+                    <label htmlFor={`edit-action-${automation.id}`}>ACTION</label>
+                    <select
+                      id={`edit-action-${automation.id}`}
+                      value={editForm.action}
+                      onChange={event =>
+                        setEditForm(prev => ({
+                          ...prev,
+                          action: event.target.value
+                        }))}
+                    >
+                      {ACTION_OPTIONS.map(option => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    {editForm.action === 'chat' && (
+                      <>
+                        <label htmlFor={`edit-provider-${automation.id}`}>AI ENGINE</label>
+                        <select
+                          id={`edit-provider-${automation.id}`}
+                          value={editForm.provider}
+                          onChange={event =>
+                            setEditForm(prev => ({
+                              ...prev,
+                              provider: event.target.value
+                            }))}
+                        >
+                          <option value="ollama">Ollama · Local</option>
+                          <option value="gemini">Gemini · Cloud</option>
+                          <option value="openai">OpenAI · Cloud</option>
+                        </select>
+
+                        <label htmlFor={`edit-prompt-${automation.id}`}>PROMPT</label>
+                        <textarea
+                          id={`edit-prompt-${automation.id}`}
+                          rows={3}
+                          maxLength={4000}
+                          value={editForm.prompt}
+                          onChange={event =>
+                            setEditForm(prev => ({
+                              ...prev,
+                              prompt: event.target.value
+                            }))}
+                        />
+                      </>
+                    )}
+
+                    {editForm.action === 'qa_scan' && (
+                      <>
+                        <label htmlFor={`edit-target-${automation.id}`}>
+                          TARGET URL
+                        </label>
+                        <input
+                          id={`edit-target-${automation.id}`}
+                          type="text"
+                          maxLength={500}
+                          value={editForm.target}
+                          placeholder="https://your-site.example"
+                          onChange={event =>
+                            setEditForm(prev => ({
+                              ...prev,
+                              target: event.target.value
+                            }))}
+                        />
+                        <p className="muted">
+                          Only scan a site you own or are authorized to test.
+                        </p>
+                      </>
+                    )}
+
+                    <label>SCHEDULE</label>
+                    <div className="interval-presets">
+                      <button
+                        type="button"
+                        className={editForm.schedule_type === 'interval' ? 'preset active' : 'preset'}
+                        onClick={() =>
+                          setEditForm(prev => ({
+                            ...prev,
+                            schedule_type: 'interval'
+                          }))}
+                      >
+                        Every N minutes
+                      </button>
+                      <button
+                        type="button"
+                        className={editForm.schedule_type === 'time' ? 'preset active' : 'preset'}
+                        onClick={() =>
+                          setEditForm(prev => ({
+                            ...prev,
+                            schedule_type: 'time'
+                          }))}
+                      >
+                        At a set time
+                      </button>
+                      <button
+                        type="button"
+                        className={editForm.schedule_type === 'once' ? 'preset active' : 'preset'}
+                        onClick={() =>
+                          setEditForm(prev => ({
+                            ...prev,
+                            schedule_type: 'once'
+                          }))}
+                      >
+                        Once at a date &amp; time
+                      </button>
+                    </div>
+
+                    {editForm.schedule_type === 'interval' ? (
+                      <div className="interval-row">
+                        <input
+                          type="number"
+                          min="1"
+                          max="10080"
+                          value={editForm.interval_minutes}
+                          onChange={event =>
+                            setEditForm(prev => ({
+                              ...prev,
+                              interval_minutes: event.target.value
+                            }))}
+                        />
+                        <span className="muted">minutes</span>
+                      </div>
+                    ) : editForm.schedule_type === 'time' ? (
+                      <>
+                        <div className="interval-row">
+                          <input
+                            type="time"
+                            value={editForm.time_of_day}
+                            onChange={event =>
+                              setEditForm(prev => ({
+                                ...prev,
+                                time_of_day: event.target.value
+                              }))}
+                          />
+                          <span className="muted">
+                            {timezone ? `${timezone} (this PC's clock)` : "this PC's clock"}
+                          </span>
+                        </div>
+                        <div className="interval-presets">
+                          {WEEKDAYS.map((label, day) => (
+                            <button
+                              key={label}
+                              type="button"
+                              className={editForm.days_of_week.includes(day) ? 'preset active' : 'preset'}
+                              onClick={() =>
+                                setEditForm(prev => ({
+                                  ...prev,
+                                  days_of_week: prev.days_of_week.includes(day)
+                                    ? prev.days_of_week.filter(item => item !== day)
+                                    : [...prev.days_of_week, day].sort()
+                                }))}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="interval-row">
+                        <input
+                          type="datetime-local"
+                          value={editForm.run_at}
+                          onChange={event =>
+                            setEditForm(prev => ({
+                              ...prev,
+                              run_at: event.target.value
+                            }))}
+                        />
+                        <span className="muted">
+                          {timezone ? `${timezone} (this PC's clock)` : "this PC's clock"}
+                        </span>
+                      </div>
+                    )}
+
+                    <label className="authorize">
+                      <input
+                        type="checkbox"
+                        checked={editForm.authorized}
+                        onChange={event =>
+                          setEditForm(prev => ({
+                            ...prev,
+                            authorized: event.target.checked
+                          }))}
+                      />
+                      <span>
+                        <b>I authorize this automation.</b>
+                        <small>
+                          It may run on its schedule and use the selected AI
+                          engine. Unchecking disables it.
+                        </small>
+                      </span>
+                    </label>
+
+                    {editError && (
+                      <p className="automation-error red">
+                        <TriangleAlert size={12} /> {editError}
+                      </p>
+                    )}
+
+                    <div className="automation-actions">
+                      <button
+                        type="submit"
+                        className="primary-btn"
+                        disabled={isBusy}
+                      >
+                        <ShieldCheck size={14} />
+                        {isBusy ? 'SAVING...' : 'SAVE CHANGES'}
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        onClick={cancelEdit}
+                        disabled={isBusy}
+                      >
+                        CANCEL
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                <div className="automation-card-top">
+                  <div>
+                    <h3>{automation.name}</h3>
+                    <div className="automation-meta">
+                      <span className="tag-action">
+                        {ACTION_LABELS[automation.action]}
+                      </span>
+                      <span className={`tag-state ${status}`}>
+                        {status.toUpperCase()}
+                      </span>
+                      <span className="muted">
+                        <Clock3 size={11} /> {formatSchedule(automation)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="automation-actions">
+                    {automation.authorized ? (
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        disabled={isBusy || !engineEnabled}
+                        onClick={() => runNow(automation.id)}
+                      >
+                        <Play size={11} /> RUN NOW
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        disabled={isBusy}
+                        onClick={() =>
+                          patchAutomation(automation.id, {
+                            authorized: true,
+                            enabled: true
+                          })}
+                      >
+                        <ShieldCheck size={11} /> AUTHORIZE
+                      </button>
+                    )}
+
+                    {automation.authorized && status !== 'done' && (
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        disabled={isBusy}
+                        onClick={() =>
+                          patchAutomation(automation.id, {
+                            enabled: !automation.enabled
+                          })}
+                      >
+                        {automation.enabled
+                          ? <><Square size={11} /> PAUSE</>
+                          : <><Play size={11} /> ENABLE</>}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      disabled={isBusy}
+                      onClick={() => startEdit(automation)}
+                    >
+                      <Pencil size={11} /> EDIT
+                    </button>
+
+                    <button
+                      type="button"
+                      className="ghost-btn danger"
+                      disabled={isBusy}
+                      onClick={() => deleteAutomation(automation.id)}
+                    >
+                      <Trash2 size={11} /> DELETE
+                    </button>
+                  </div>
+                </div>
+
+                <div className="automation-times">
+                  <span>
+                    NEXT <b>{formatRelative(automation.next_run_at)}</b>
+                    {automation.next_run_at && (
+                      <small>{formatWhen(automation.next_run_at)}</small>
+                    )}
+                  </span>
+                  <span>
+                    LAST <b>{formatRelative(automation.last_run_at)}</b>
+                    {automation.last_status && (
+                      <small className={lastRunTone(automation.last_status)}>
+                        {automation.last_status.toUpperCase()}
+                      </small>
+                    )}
+                  </span>
+                  <span>
+                    RUNS <b>{automation.run_count ?? 0}</b>
+                  </span>
+                </div>
+
+                {automation.last_error && (
+                  <p className="automation-error red">
+                    <TriangleAlert size={12} /> {automation.last_error}
+                  </p>
+                )}
+
+                {automation.action === 'chat' && automation.prompt && (
+                  <p className="automation-prompt">
+                    “{automation.prompt}”
+                  </p>
+                )}
+
+                {automation.action === 'qa_scan' && automation.target && (
+                  <p className="automation-prompt">
+                    Target: {automation.target}
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  className="history-toggle"
+                  onClick={() => toggleRuns(automation.id)}
+                >
+                  <FileText size={12} />
+                  {openRuns[automation.id] ? 'HIDE HISTORY' : 'RUN HISTORY'}
+                </button>
+
+                {openRuns[automation.id] && (
+                  <div className="run-history">
+                    {!runLog && (
+                      <span className="muted">Loading runs...</span>
+                    )}
+
+                    {runLog && runLog.length === 0 && (
+                      <span className="muted">No runs recorded yet.</span>
+                    )}
+
+                    {runLog && runLog.length > 0 && runLog.map(run => (
+                      <div className="run-row" key={run.id}>
+                        <div className="run-row-head">
+                          <span className={`run-status ${lastRunTone(run.status)}`}>
+                            {run.status === 'success'
+                              ? <CircleCheck size={11} />
+                              : <Activity size={11} />}
+                            {run.status.toUpperCase()}
+                          </span>
+                          <span className="muted">
+                            {run.trigger} · {formatWhen(run.started_at)}
+                          </span>
+                        </div>
+                        {(run.output || run.error) && (
+                          <pre className={run.error ? 'red' : undefined}>
+                            {(run.error || run.output || '').slice(0, 400)}
+                          </pre>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                  </>
+                )}
+              </article>
+            )
+          })}
+        </div>
+      </div>
+    </section>
+  )
+}
