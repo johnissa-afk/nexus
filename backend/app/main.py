@@ -19,7 +19,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from . import automations, db, marketdata, monitor, notifications, oui, qa, security, trading
+from . import automations, db, marketdata, monitor, notifications, oui, providers, qa, security, trading
 
 load_dotenv()
 
@@ -189,6 +189,49 @@ async def _provider_reply(
     return payload.get("message", {}).get("content", ""), OLLAMA_MODEL
 
 
+class ProviderFailure(Exception):
+    def __init__(self, provider: str, info: dict):
+        self.provider = provider
+        self.info = info
+        super().__init__(info.get("detail") or info.get("title") or "Provider failed.")
+
+
+async def _reply_with_fallback(
+    provider: str, messages: list[dict]
+) -> tuple[str, str, str, str | None]:
+    """Reply plus the provider actually used and an optional fallback notice.
+
+    A cloud provider failure never leaves the user with a dead end while a
+    local model is available. The original error is preserved if fallback
+    also fails.
+    """
+    label = providers.LABELS.get(provider, provider)
+
+    try:
+        reply, model = await _provider_reply(provider, messages)
+        return reply, model, provider, None
+    except Exception as exc:
+        info = providers.classify_error(exc)
+        logger.warning("%s failed (%s): %s", label, info["kind"], info["detail"])
+
+        if provider != "ollama" and providers.FALLBACK_ENABLED:
+            try:
+                reply, model = await _provider_reply("ollama", messages)
+
+                if reply.strip():
+                    return (
+                        reply,
+                        model,
+                        "ollama",
+                        f"{label} unavailable ({info['title']}). "
+                        "Answered by Ollama instead.",
+                    )
+            except Exception:
+                logger.exception("Ollama fallback failed")
+
+        raise ProviderFailure(provider, info) from exc
+
+
 async def _run_action(job: dict) -> str:
     if job["action"] == "monitor_report":
         snapshot = await asyncio.to_thread(monitor.snapshot)
@@ -204,7 +247,12 @@ async def _run_action(job: dict) -> str:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ]
-        reply, _ = await _provider_reply(job["provider"], messages)
+        reply, _model, used, notice = await _reply_with_fallback(
+            job["provider"], messages
+        )
+
+        if notice:
+            logger.info("Automation %s: %s", job.get("id"), notice)
 
         if not reply.strip():
             raise ValueError("The provider returned an empty response.")
@@ -353,6 +401,9 @@ async def lifespan(_: FastAPI):
     # Refresh the public IEEE vendor registry in the background (monthly at most).
     oui_task = asyncio.create_task(asyncio.to_thread(oui.refresh_registry))
 
+    # Probe AI providers in the background so the first status request is fast.
+    providers.prewarm()
+
     worker = asyncio.create_task(_automation_worker())
     trading_worker = asyncio.create_task(_trading_worker())
 
@@ -362,6 +413,7 @@ async def lifespan(_: FastAPI):
         worker.cancel()
         trading_worker.cancel()
         oui_task.cancel()
+        providers.cancel()
         trading.disable_auto("server stopping")
 
         for scan_task in list(qa._tasks.values()):
@@ -700,28 +752,43 @@ async def restore_backup(request: BackupRestore):
     return result
 
 
-@app.get("/api/ai/status")
-async def ai_status():
-    ollama_available = False
-
-    try:
-        async with httpx.AsyncClient(timeout=2.5) as client:
-            response = await client.get(
-                f"{OLLAMA_BASE_URL}/api/tags"
-            )
-            ollama_available = response.is_success
-    except httpx.HTTPError:
-        pass
+async def _ai_status_payload(force: bool = False) -> dict:
+    health = await providers.health(force=force)
+    engines = health["providers"]
+    openai = engines.get("openai") or {}
+    gemini = engines.get("gemini") or {}
+    ollama = engines.get("ollama") or {}
 
     return {
+        # Kept for older UI pieces and automations.
         "openai_configured": bool(OPENAI_API_KEY),
         "openai_model": OPENAI_MODEL,
         "gemini_configured": bool(GEMINI_API_KEY),
         "gemini_model": GEMINI_MODEL,
-        "ollama_available": ollama_available,
+        "ollama_available": bool(ollama.get("ok")),
         "ollama_model": OLLAMA_MODEL,
-        "ollama_base_url": OLLAMA_BASE_URL
+        "ollama_base_url": OLLAMA_BASE_URL,
+        # Truthful readiness: a configured key that is rejected or out of quota
+        # is not counted as available.
+        "openai_ready": bool(openai.get("ok")),
+        "gemini_ready": bool(gemini.get("ok")),
+        "ollama_ready": bool(ollama.get("ok")),
+        "providers": engines,
+        "checked_at": health.get("checked_at"),
+        "stale": health.get("stale", False),
+        "fallback_enabled": health.get("fallback_enabled", True),
     }
+
+
+@app.get("/api/ai/status")
+async def ai_status():
+    return await _ai_status_payload()
+
+
+@app.post("/api/ai/probe")
+async def ai_probe():
+    """Force a live check of every engine (used by the REFRESH STATUS button)."""
+    return await _ai_status_payload(force=True)
 
 
 @app.get("/api/monitor")
@@ -812,92 +879,27 @@ async def ai_chat(request: ChatRequest):
         SYSTEM_PROMPT, history, message
     )
 
-    if request.provider == "openai":
-        if not OPENAI_API_KEY:
-            raise HTTPException(
-                status_code=503,
-                detail="OpenAI API key is missing."
-            )
-
-        try:
-            client = AsyncOpenAI(api_key=OPENAI_API_KEY)
-
-            response = await client.responses.create(
-                model=OPENAI_MODEL,
-                input=conversation
-            )
-
-            reply = response.output_text
-
-        except Exception as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"OpenAI request failed: {str(exc)}"
-            ) from exc
-
-        model = OPENAI_MODEL
-        
-    elif request.provider == "gemini":
-        if not GEMINI_API_KEY:
-            raise HTTPException(
-                status_code=503,
-                detail="Gemini API key is missing."
-            )
-
-        try:
-            client = AsyncOpenAI(
-                api_key=GEMINI_API_KEY,
-                base_url=f"{GEMINI_BASE_URL}/openai/"
-            )
-
-            response = await client.chat.completions.create(
-                model=GEMINI_MODEL,
-                messages=conversation
-            )
-
-            reply = response.choices[0].message.content or ""
-
-        except Exception as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Gemini request failed: {str(exc)}"
-            ) from exc
-
-        model = GEMINI_MODEL
-
-    else:
-        try:
-            async with httpx.AsyncClient(timeout=180.0) as client:
-                response = await client.post(
-                    f"{OLLAMA_BASE_URL}/api/chat",
-                    json={
-                        "model": OLLAMA_MODEL,
-                        "messages": conversation,
-                        "stream": False
-                    }
-                )
-
-                response.raise_for_status()
-                payload = response.json()
-
-        except httpx.HTTPError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Cannot reach Ollama. Check that it is running."
-                )
-            ) from exc
-
-        reply = payload.get(
-            "message", {}
-        ).get("content", "")
-
-        model = OLLAMA_MODEL
+    try:
+        reply, model, used_provider, notice = await _reply_with_fallback(
+            request.provider, conversation
+        )
+    except ProviderFailure as failure:
+        info = failure.info
+        status_code = (
+            429 if info["kind"] in ("quota", "rate_limit")
+            else 503 if info["kind"] in ("config", "network")
+            else 502
+        )
+        label = providers.LABELS.get(failure.provider, failure.provider)
+        raise HTTPException(
+            status_code=status_code,
+            detail=f"{label}: {info['detail']}"
+        ) from failure
 
     if not reply:
         raise HTTPException(
             status_code=502,
-            detail=f"{request.provider} returned an empty response."
+            detail=f"{used_provider} returned an empty response."
         )
 
     await asyncio.to_thread(
@@ -905,12 +907,15 @@ async def ai_chat(request: ChatRequest):
         conversation_id,
         message,
         reply,
-        request.provider,
+        used_provider,
         model
     )
 
     return {
-        "provider": request.provider,
+        "provider": used_provider,
+        "requested_provider": request.provider,
+        "fallback": bool(notice),
+        "notice": notice,
         "model": model,
         "reply": reply,
         "conversation_id": conversation_id
@@ -1341,14 +1346,22 @@ async def qa_ai_summary(scan_id: str, request: QASummaryBody):
         raise HTTPException(status_code=404, detail="Finished scan not found.")
 
     try:
-        text, model = await _provider_reply(request.provider, qa.summary_prompt(scan["report"]))
-    except Exception as error:
-        logger.exception("QA summary failed")
-        raise HTTPException(status_code=503, detail=f"AI provider failed: {type(error).__name__}")
+        text, model, used, notice = await _reply_with_fallback(
+            request.provider, qa.summary_prompt(scan["report"])
+        )
+    except ProviderFailure as failure:
+        info = failure.info
+        logger.warning("QA summary failed: %s", info["detail"])
+        raise HTTPException(status_code=503, detail=info["detail"]) from failure
 
     text = text.strip()[:6000]
     await asyncio.to_thread(qa.save_summary, scan_id, text)
-    return {"summary": text, "model": model}
+    return {
+        "summary": text,
+        "model": model,
+        "provider": used,
+        "notice": notice,
+    }
 
 
 @app.get("/api/qa/scans/{scan_id}/report.{fmt}")

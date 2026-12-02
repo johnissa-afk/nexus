@@ -35,6 +35,7 @@ export default function QAScanner() {
   const [filter, setFilter] = useState('all')
   const [open, setOpen] = useState(null)
   const [provider, setProvider] = useState('ollama')
+  const [summaryNotice, setSummaryNotice] = useState(null)
   const [summarizing, setSummarizing] = useState(false)
   const timer = useRef(null)
 
@@ -91,6 +92,7 @@ export default function QAScanner() {
     try {
       const result = await post(`/api/qa/scans/${scan.id}/ai-summary`, { provider })
       setScan(prev => ({ ...prev, ai_summary: result.summary }))
+      setSummaryNotice(result.notice || null)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -243,6 +245,7 @@ export default function QAScanner() {
                 </button>
               </div>
             </div>
+            {summaryNotice && <small className="msg-notice">{summaryNotice}</small>}
             {scan.ai_summary
               ? <pre className="qa-summary">{scan.ai_summary}</pre>
               : <div className="sec-empty">Optional. Sends finding titles (not page contents) to the provider you choose; Ollama stays on this PC.</div>}

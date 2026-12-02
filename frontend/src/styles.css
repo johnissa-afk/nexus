@@ -763,8 +763,13 @@ button, input, select {
   font: 10px monospace;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 9px;
   border-bottom: 1px solid #1d2b3d;
+}
+
+.provider-info .refresh-btn {
+  margin-left: auto;
 }
 
 .status-dot {
@@ -849,6 +854,14 @@ button, input, select {
 
 .message-role small {
   color: #687d96;
+}
+
+.msg-notice {
+  display: block;
+  margin-top: 4px;
+  color: #dcb26c;
+  font: 9px monospace;
+  letter-spacing: 0.02em;
 }
 
 .message-content p {

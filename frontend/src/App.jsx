@@ -62,6 +62,7 @@ export default function App() {
   const [backupInfo, setBackupInfo] = useState(null)
   const [backupError, setBackupError] = useState(null)
   const [restoreBusy, setRestoreBusy] = useState(null)
+  const [probing, setProbing] = useState(false)
   const endRef = useRef(null)
 
   async function refreshStatus() {
@@ -80,6 +81,26 @@ export default function App() {
       setApiState('online')
     } catch {
       setApiState('offline')
+    }
+  }
+
+  async function probeProviders() {
+    setProbing(true)
+
+    try {
+      const response = await fetch('/api/ai/probe', { method: 'POST' })
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Provider check failed.')
+      }
+
+      setStatus(data)
+      setApiState('online')
+    } catch {
+      await refreshStatus()
+    } finally {
+      setProbing(false)
     }
   }
 
@@ -316,7 +337,8 @@ export default function App() {
         {
           role: 'assistant',
           text: data.reply,
-          model: data.model
+          model: data.model,
+          notice: data.notice || null
         }
       ])
 
@@ -339,6 +361,29 @@ export default function App() {
     provider === 'openai'
       ? 'OPENAI CLOUD'
       : provider === 'gemini' ? 'GEMINI CLOUD' : 'OLLAMA LOCAL'
+
+  const engines = status?.providers ?? {}
+  const readyCount = Object.values(engines).filter(engine => engine.ok).length
+  const selectedEngine = engines[provider]
+  const selectedDot = selectedEngine
+    ? selectedEngine.ok
+      ? 'green'
+      : selectedEngine.kind === 'rate_limit' ? 'amber' : 'red'
+    : 'amber'
+
+  function engineTag(key) {
+    const engine = engines[key]
+
+    if (!engine) return 'checking'
+    if (engine.ok) return 'ready'
+    if (engine.kind === 'config') return 'no key'
+    if (engine.kind === 'quota') return 'quota exhausted'
+    if (engine.kind === 'auth') return 'key rejected'
+    if (engine.kind === 'rate_limit') return 'rate limited'
+    if (engine.kind === 'model') return 'model missing'
+    if (engine.kind === 'network') return 'offline'
+    return 'unavailable'
+  }
 
   return (
     <main className="app-shell">
@@ -452,11 +497,15 @@ export default function App() {
             <div className="metric-card">
               <span>AI PROVIDERS</span>
               <strong>
-                {status
-                  ? `${Number(status.openai_configured) + Number(status.gemini_configured) + Number(status.ollama_available)} / 3`
-                  : '— / 3'}
+                {status ? `${readyCount} / 3` : '— / 3'}
               </strong>
-              <small>Configured and reachable</small>
+              <small>
+                {status
+                  ? Object.values(engines).filter(engine => !engine.ok)
+                      .map(engine => `${engine.label} ${engineTag(engine.provider)}`)
+                      .join(' · ') || 'All engines ready'
+                  : 'Checking engines'}
+              </small>
             </div>
 
             <div className="metric-card">
@@ -592,9 +641,9 @@ export default function App() {
 					  value={provider}
 					  onChange={e => setProvider(e.target.value)}
 					>
-					  <option value="ollama">Ollama · Local</option>
-					  <option value="gemini">Gemini · Cloud</option>
-					  <option value="openai">OpenAI · Cloud</option>
+					  <option value="ollama">Ollama · Local · {engineTag('ollama')}</option>
+					  <option value="gemini">Gemini · Cloud · {engineTag('gemini')}</option>
+					  <option value="openai">OpenAI · Cloud · {engineTag('openai')}</option>
 					</select>
                   <ChevronDown size={14} />
                 </div>
@@ -645,31 +694,26 @@ export default function App() {
             </div>
 
             <div className="provider-info">
-			  <span
-				className={
-				  "status-dot " +
-				  (provider === "openai"
-					? (status?.openai_configured ? "green" : "red")
-					: provider === "gemini"
-					  ? (status?.gemini_configured ? "green" : "red")
-					  : (status?.ollama_available ? "green" : "red"))
-				}
-			  />
+			  <span className={`status-dot ${selectedDot}`} />
 
-			  {provider === "openai"
-				? (status?.openai_configured
-					? "OpenAI configured · " + status.openai_model
-					: "OpenAI API key not configured")
-				: provider === "gemini"
-				  ? (status?.gemini_configured
-					  ? "Gemini configured · " + status.gemini_model
-					  : "Gemini API key not configured")
-				  : (status?.ollama_available
-					  ? "Ollama available · " + status.ollama_model
-					  : "Ollama unavailable")}
+			  <span>
+				{selectedEngine
+				  ? `${selectedEngine.label} · ${engineTag(provider)} · ${selectedEngine.model}`
+				  : 'Checking engines...'}
+				{selectedEngine?.latency_ms != null && selectedEngine.ok
+				  ? ` · ${selectedEngine.latency_ms} ms`
+				  : ''}
+				{selectedEngine && !selectedEngine.ok
+				  ? ` — ${selectedEngine.detail}`
+				  : ''}
+			  </span>
 
-			  <button onClick={refreshStatus} className="refresh-btn">
-				REFRESH STATUS
+			  <button
+				onClick={probeProviders}
+				className="refresh-btn"
+				disabled={probing}
+			  >
+				{probing ? 'CHECKING...' : 'REFRESH STATUS'}
 			  </button>
 			</div>
 
@@ -689,6 +733,7 @@ export default function App() {
                         : item.role === 'error' ? 'SYSTEM ERROR' : 'JARVIS'}
                       {item.model && <small> · {item.model}</small>}
                     </span>
+                    {item.notice && <small className="msg-notice">{item.notice}</small>}
                     <p>{item.text}</p>
                   </div>
                 </div>

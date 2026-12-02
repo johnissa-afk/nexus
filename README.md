@@ -14,6 +14,9 @@ NEXUS is a local-first dashboard with six active modules:
 - FastAPI backend with chat, conversation, telemetry, automation, security, QA,
   and trading endpoints.
 - JARVIS chat against Ollama, OpenAI, or Gemini, with a server-side system prompt.
+  Provider health is probed for real: a key that is missing, rejected, out of
+  quota, or rate-limited is shown as unavailable instead of counted as ready.
+  If a cloud engine fails, JARVIS answers with Ollama and labels the fallback.
 - Conversations and messages persisted locally in SQLite (`backend/data/nexus.db`).
 - Conversation picker, new-chat, and delete controls in the JARVIS panel.
 - System Monitor: live CPU, per-core load, memory, disks, network throughput, and top
@@ -116,6 +119,8 @@ guards, and ARP/OUI parsing.
 
 **Core**
 - `GET /api/health` — service status and version
+- `GET /api/ai/status` — cached provider health (ready, missing key, quota, auth, network)
+- `POST /api/ai/probe` — force a live check of every AI engine
 - `GET /api/ai/status` — which providers are configured/reachable
 - `POST /api/ai/chat` — send a message; creates a conversation if `conversation_id` is omitted
 - `GET /api/conversations`, `GET /api/conversations/{id}`, `DELETE /api/conversations/{id}`
@@ -168,6 +173,11 @@ guards, and ARP/OUI parsing.
 
 Provider keys are optional; Ollama works without any. `OPENAI_API_KEY`,
 `GEMINI_API_KEY`, and Ollama settings live only in the backend.
+
+Provider health:
+- `AI_FALLBACK_ENABLED=true` — on a cloud failure, answer with Ollama instead
+- `AI_HEALTH_TTL_SECONDS=300` — how long a probe result is cached
+- `AI_PROBE_TIMEOUT_SECONDS=10` — per-engine probe timeout
 
 Automation:
 - `AUTOMATIONS_ENABLED=true` — global kill switch for scheduled jobs
