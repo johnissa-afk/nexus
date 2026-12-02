@@ -919,12 +919,15 @@ async def _run(scan_id: str, url: str, max_pages: int, check_external: bool) -> 
                 f"({report.get('grade')}) · {counts.get('high', 0)} high, "
                 f"{counts.get('medium', 0)} medium"
             ),
+            "qa",
         )
     elif status == "error":
         await asyncio.to_thread(
             notifications.notify,
             "QA scan failed",
             f"{url}: {error}"[:200],
+            "qa",
+            "warning",
         )
 
 

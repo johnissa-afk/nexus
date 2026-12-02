@@ -6,6 +6,8 @@ import {
   Database, Download, RotateCcw
 } from 'lucide-react'
 
+import NotificationCenter from './Notifications'
+
 const SystemMonitor = lazy(() => import('./SystemMonitor'))
 const Automations = lazy(() => import('./Automations'))
 const Security = lazy(() => import('./Security'))
@@ -622,6 +624,8 @@ export default function App() {
               )}
             </div>
           </section>
+
+          <NotificationCenter />
 
           <section className="jarvis-panel">
             <div className="chat-header">

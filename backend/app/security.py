@@ -1171,6 +1171,8 @@ async def run_quick_scan() -> dict:
             notifications.notify,
             "Security scan: review needed",
             "; ".join(parts)[:200],
+            "security",
+            "warning",
         )
 
     return {"changes": changes, "summary": summary}

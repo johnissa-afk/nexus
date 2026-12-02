@@ -232,8 +232,13 @@ def _alert(title: str, message: str) -> None:
         return
 
     try:
+        level = "warning" if any(
+            word in title.lower() for word in ("rejected", "failed", "unknown", "disabled", "engaged")
+        ) else "info"
         threading.Thread(
-            target=notifications.notify, args=(title, message), daemon=True
+            target=notifications.notify,
+            args=(title, message, "trading", level),
+            daemon=True,
         ).start()
     except RuntimeError:
         pass

@@ -333,6 +333,7 @@ async def _execute_job(job: dict, trigger: str) -> dict | None:
                 notifications.notify,
                 f"Automation complete: {job['name']}",
                 summary,
+                "automation",
             )
         elif run["status"] == "error":
             detail = " ".join((run.get("error") or "Unknown error").split())[:160]
@@ -340,6 +341,8 @@ async def _execute_job(job: dict, trigger: str) -> dict | None:
                 notifications.notify,
                 f"Automation failed: {job['name']}",
                 detail,
+                "automation",
+                "warning",
             )
 
     return run
@@ -394,6 +397,7 @@ async def _trading_worker() -> None:
 async def lifespan(_: FastAPI):
     await asyncio.to_thread(db.init_db)
     await asyncio.to_thread(automations.init_db)
+    await asyncio.to_thread(notifications.init_db)
     await asyncio.to_thread(security.init_db)
     await asyncio.to_thread(trading.init_db)
     await asyncio.to_thread(qa.init_db)
@@ -511,6 +515,22 @@ class DeviceUpdate(BaseModel):
 class BackupRestore(BaseModel):
     filename: str = Field(min_length=1, max_length=200)
     confirm: str = Field(max_length=40)
+
+
+class NotificationSettingsBody(BaseModel):
+    master: bool | None = None
+    automation: bool | None = None
+    security: bool | None = None
+    qa: bool | None = None
+    trading: bool | None = None
+    system: bool | None = None
+    quiet_enabled: bool | None = None
+    quiet_start: str | None = Field(default=None, max_length=5)
+    quiet_end: str | None = Field(default=None, max_length=5)
+
+
+class NotificationTestBody(BaseModel):
+    module: Literal["automation", "security", "qa", "trading", "system"] = "system"
 
 
 class OrderBody(BaseModel):
@@ -740,16 +760,65 @@ async def restore_backup(request: BackupRestore):
         raise HTTPException(500, f"Could not restore the backup: {exc}") from exc
 
     # Re-apply migrations, then reset in-memory module state to the restored data.
-    for module in (db, automations, security, trading, qa):
+    for module in (db, automations, notifications, security, trading, qa):
         await asyncio.to_thread(module.init_db)
 
     await asyncio.to_thread(
         notifications.notify,
         "Database restored",
         f"Restored {result['restored']}. Safety copy: {result['pre_restore']['name']}.",
+        "system",
     )
 
     return result
+
+
+# ----------------------------------------------------------- notifications
+
+
+@app.get("/api/notifications")
+async def notification_center(limit: int = 30):
+    return {
+        "items": await asyncio.to_thread(notifications.history, limit),
+        "settings": await asyncio.to_thread(notifications.settings),
+    }
+
+
+@app.put("/api/notifications/settings")
+async def notification_settings_update(request: NotificationSettingsBody):
+    patch = request.model_dump(exclude_none=True)
+
+    try:
+        updated = await asyncio.to_thread(notifications.update_settings, patch)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    return {"settings": updated}
+
+
+@app.post("/api/notifications/test")
+async def notification_test(request: NotificationTestBody):
+    delivered = await asyncio.to_thread(
+        notifications.notify,
+        "NEXUS test notification",
+        f"Toasts are working for the {request.module} module.",
+        request.module,
+        "info",
+        True,
+    )
+    return {
+        "delivered": delivered,
+        "detail": (
+            "Test toast sent." if delivered
+            else "Toast could not be delivered. Check Windows notifications and PowerShell."
+        ),
+    }
+
+
+@app.delete("/api/notifications")
+async def notification_clear():
+    cleared = await asyncio.to_thread(notifications.clear_history)
+    return {"cleared": cleared}
 
 
 async def _ai_status_payload(force: bool = False) -> dict:

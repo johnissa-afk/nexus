@@ -61,8 +61,11 @@ NEXUS is a local-first dashboard with six active modules:
 - Desktop notifications: Windows toasts when a scheduled automation finishes or
   fails, when a security scan finds new devices/ports, when a QA scan completes,
   and for trading events (orders, exits, kill switch, auto-trader changes).
-  Set `NOTIFICATIONS_ENABLED=false` to silence everything, or
-  `TRADING_NOTIFICATIONS=false` to silence trading only.
+  A Notification Center on the Overview page shows recent events (delivered or
+  suppressed), per-module switches, quiet hours, and a test-toast button.
+  Settings persist in SQLite; `NOTIFICATIONS_ENABLED` and
+  `TRADING_NOTIFICATIONS` only seed the defaults on first run. Suppression never
+  stops the underlying action.
 
 ## Requirements
 - Windows 11
@@ -169,6 +172,12 @@ guards, and ARP/OUI parsing.
 - `POST /api/backup/restore` — replace the database from a verified local snapshot
   (requires `"confirm": "RESTORE"`; saves a pre-restore copy first)
 
+**Notifications**
+- `GET /api/notifications?limit=30` — recent events plus current settings
+- `PUT /api/notifications/settings` — master, per-module switches, quiet hours
+- `POST /api/notifications/test` — force a toast (ignores switches and quiet hours)
+- `DELETE /api/notifications` — clear the history (settings are kept)
+
 ## Environment (`backend/.env`)
 
 Provider keys are optional; Ollama works without any. `OPENAI_API_KEY`,
@@ -184,9 +193,9 @@ Automation:
 - `AUTOMATION_TICK_SECONDS=15` — scheduler check interval
 
 Notifications:
-- `NOTIFICATIONS_ENABLED=true` — Windows toast alerts for background events
-- `TRADING_NOTIFICATIONS=true` — trading-only toasts (orders, exits, kill switch,
-  auto-trader changes); set `false` to keep other alerts but silence trading
+- `NOTIFICATIONS_ENABLED=true` — initial master switch (the Notification Center
+  stores later changes in SQLite)
+- `TRADING_NOTIFICATIONS=true` — initial trading switch
 - `NEXUS_TOAST_APP_ID=NEXUS` — optional toast source name
 
 Backups:
