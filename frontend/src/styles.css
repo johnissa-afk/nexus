@@ -1047,6 +1047,24 @@ button, input, select {
   color: #60d7ec;
 }
 
+.live-context {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  padding: 1px 5px;
+  border: 1px solid #2f5a55;
+  border-radius: 3px;
+  color: #6fd0b3;
+  font: 8px monospace;
+  letter-spacing: 0.08em;
+  width: fit-content;
+}
+
+.context-tag {
+  color: #6fd0b3 !important;
+}
+
 .provider-control {
   display: flex;
   align-items: center;

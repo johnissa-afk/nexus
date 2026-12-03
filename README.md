@@ -17,6 +17,11 @@ NEXUS is a local-first dashboard with six active modules:
   Provider health is probed for real: a key that is missing, rejected, out of
   quota, or rate-limited is shown as unavailable instead of counted as ready.
   If a cloud engine fails, JARVIS answers with Ollama and labels the fallback.
+  Replies are grounded in a compact, read-only snapshot of security findings,
+  the next scheduled job, portfolio/P&L, QA scores, and system load, so questions
+  about your own dashboard are answered from current data rather than guesses.
+  The snapshot is cached briefly, contains no credentials or message content,
+  and can be disabled with `JARVIS_LIVE_CONTEXT=false`.
 - Conversations and messages persisted locally in SQLite (`backend/data/nexus.db`).
 - Conversation picker, new-chat, and delete controls in the JARVIS panel.
 - System Monitor: live CPU, per-core load, memory, disks, network throughput, and top
@@ -192,6 +197,13 @@ Provider health:
 - `AI_FALLBACK_ENABLED=true` — on a cloud failure, answer with Ollama instead
 - `AI_HEALTH_TTL_SECONDS=300` — how long a probe result is cached
 - `AI_PROBE_TIMEOUT_SECONDS=10` — per-engine probe timeout
+
+JARVIS context:
+- `JARVIS_LIVE_CONTEXT=true` — ground replies in current security, scheduling,
+  portfolio, QA, and system telemetry (read-only; no credentials or chat content)
+- `JARVIS_CONTEXT_TTL_SECONDS=60` — how long that snapshot is cached
+- `JARVIS_SYSTEM_PROMPT` — optional full prompt override; live context is still
+  appended when enabled
 
 Automation:
 - `AUTOMATIONS_ENABLED=true` — global kill switch for scheduled jobs

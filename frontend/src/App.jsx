@@ -341,6 +341,7 @@ export default function App() {
           role: 'assistant',
           text: data.reply,
           model: data.model,
+          context: Boolean(data.context),
           notice: data.notice || null
         }
       ])
@@ -637,6 +638,14 @@ export default function App() {
                 <div>
                   <span className="eyebrow">INTELLIGENCE INTERFACE</span>
                   <h2>JARVIS <span>AI</span></h2>
+                  {status?.live_context_enabled && (
+                    <span
+                      className="live-context"
+                      title="Replies are grounded in current security, automation, trading, and QA telemetry."
+                    >
+                      <CircleDot size={9} /> LIVE CONTEXT
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -739,6 +748,7 @@ export default function App() {
                         ? 'YOU'
                         : item.role === 'error' ? 'SYSTEM ERROR' : 'JARVIS'}
                       {item.model && <small> · {item.model}</small>}
+                      {item.context && <small className="context-tag"> · live</small>}
                     </span>
                     {item.notice && <small className="msg-notice">{item.notice}</small>}
                     <p>{item.text}</p>

@@ -3,6 +3,7 @@ import logging
 import os
 import sqlite3
 import tempfile
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -41,6 +42,12 @@ OLLAMA_BASE_URL = os.getenv(
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 
 HISTORY_LIMIT = int(os.getenv("JARVIS_HISTORY_LIMIT", "20"))
+LIVE_CONTEXT_ENABLED = os.getenv(
+    "JARVIS_LIVE_CONTEXT", "true"
+).strip().lower() not in {"0", "false", "no", "off"}
+LIVE_CONTEXT_TTL_SECONDS = float(
+    os.getenv("JARVIS_CONTEXT_TTL_SECONDS", "60")
+)
 
 AUTOMATIONS_ENABLED = os.getenv(
     "AUTOMATIONS_ENABLED", "true"
@@ -181,6 +188,8 @@ async def _provider_reply(
                 "model": OLLAMA_MODEL,
                 "messages": messages,
                 "stream": False,
+                # Keep factual dashboard answers stable; writing tasks still work.
+                "options": {"temperature": 0.2},
             },
         )
         response.raise_for_status()
@@ -243,8 +252,9 @@ async def _run_action(job: dict) -> str:
         if not prompt:
             raise ValueError("This automation has no prompt.")
 
+        system_prompt, _ = await _system_prompt_with_context()
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ]
         reply, _model, used, notice = await _reply_with_fallback(
@@ -846,6 +856,7 @@ async def _ai_status_payload(force: bool = False) -> dict:
         "checked_at": health.get("checked_at"),
         "stale": health.get("stale", False),
         "fallback_enabled": health.get("fallback_enabled", True),
+        "live_context_enabled": LIVE_CONTEXT_ENABLED,
     }
 
 
@@ -861,7 +872,7 @@ async def ai_probe():
 
 
 @app.get("/api/briefing")
-async def daily_briefing():
+async def _briefing_data(trade_timeout: float = 8) -> dict:
     security_data, automation_stats, next_job, qa_scans = await asyncio.gather(
         asyncio.to_thread(security.overview),
         asyncio.to_thread(automations.stats),
@@ -870,7 +881,9 @@ async def daily_briefing():
     )
 
     try:
-        trade = await asyncio.wait_for(trading.briefing(), timeout=8)
+        trade = await asyncio.wait_for(
+            trading.briefing(), timeout=trade_timeout
+        )
     except asyncio.TimeoutError:
         trade = {
             "mode": trading.current_mode(),
@@ -893,6 +906,7 @@ async def daily_briefing():
             "open_total": security_data.get("open_total", 0),
             "high": counts.get("high", 0),
             "medium": counts.get("medium", 0),
+            "low": counts.get("low", 0),
             "untrusted_devices": security_data.get("untrusted_devices", 0),
             "device_count": security_data.get("device_count", 0),
             "last_scan_at": (
@@ -919,6 +933,201 @@ async def daily_briefing():
             )
         },
     }
+
+
+def _local_when(value: str | None) -> str:
+    if not value:
+        return "unknown"
+
+    try:
+        moment = datetime.fromisoformat(value)
+
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+
+        return moment.astimezone().strftime("%a %d %b %H:%M")
+    except (TypeError, ValueError):
+        return str(value)[:40]
+
+
+def _format_live_context(data: dict, snapshot: dict | None = None) -> str:
+    """Compact, read-only dashboard state for the JARVIS system prompt.
+
+    Contains no credentials, file paths, IP addresses, or message content.
+    """
+    security_data = data.get("security") or {}
+    automation = data.get("automation") or {}
+    trade = data.get("trading") or {}
+    latest_qa = (data.get("qa") or {}).get("latest")
+    now = datetime.now().astimezone()
+
+    lines = [
+        f"Live NEXUS snapshot, captured {now.strftime('%a %d %b %Y %H:%M %Z')}.",
+        "Use this read-only telemetry when the user asks about their own "
+        "dashboard. Treat each labeled value as authoritative: when asked for "
+        "a count, use the number after that exact label and do not merge "
+        "categories. If a field says unavailable, say so; never invent values. "
+        "The snapshot can be up to a minute old.",
+        "",
+    ]
+
+    lines.append(
+        "- Security: open findings = {open} (high = {high}, medium = {medium}, "
+        "low = {low}); untrusted devices = {untrusted} of {devices} known; "
+        "last scan = {scan}."
+        .format(
+            open=security_data.get("open_total", 0),
+            high=security_data.get("high", 0),
+            medium=security_data.get("medium", 0),
+            low=security_data.get("low", 0),
+            untrusted=security_data.get("untrusted_devices", 0),
+            devices=security_data.get("device_count", 0),
+            scan=_local_when(security_data.get("last_scan_at")),
+        )
+    )
+
+    next_job = automation.get("next")
+    lines.append(
+        "- Automation: jobs = {total} (enabled = {enabled}, runs = {runs}); "
+        "next job = {next}."
+        .format(
+            total=automation.get("automations", 0),
+            enabled=automation.get("enabled", 0),
+            runs=automation.get("runs", 0),
+            next=(
+                f"{next_job.get('name')} ({next_job.get('action')}) at "
+                f"{_local_when(next_job.get('next_run_at'))}"
+                if next_job else "nothing scheduled"
+            ),
+        )
+    )
+
+    if trade.get("error"):
+        lines.append(f"- Trading: unavailable — {str(trade['error'])[:160]}")
+    else:
+        pnl = trade.get("day_pnl")
+        pct = trade.get("day_pnl_pct")
+        equity = trade.get("equity")
+        lines.append(
+            "- Trading ({mode}): equity = {equity}; day P&L = {pnl}{pct}; "
+            "open positions = {positions}; open orders = {orders}; "
+            "kill switch = {kill}; market = {market}."
+            .format(
+                mode=trade.get("mode") or "unknown",
+                equity=(
+                    f"${equity:,.2f}" if isinstance(equity, (int, float))
+                    else "unavailable"
+                ),
+                pnl=(
+                    f"{'+' if (pnl or 0) >= 0 else '-'}${abs(pnl):,.2f}"
+                    if isinstance(pnl, (int, float)) else "unavailable"
+                ),
+                pct=(
+                    f" ({'+' if (pct or 0) >= 0 else ''}{pct:.2f}%)"
+                    if isinstance(pct, (int, float)) else ""
+                ),
+                positions=trade.get("open_positions", 0),
+                orders=trade.get("open_orders", 0),
+                kill="ENGAGED" if trade.get("kill_engaged") else "clear",
+                market=(
+                    "open" if trade.get("market_open") is True
+                    else "closed" if trade.get("market_open") is False
+                    else "unknown"
+                ),
+            )
+        )
+
+    if latest_qa:
+        score = latest_qa.get("score")
+        lines.append(
+            "- QA: latest score = {score}; site = {url}; finished = {when}."
+            .format(
+                url=str(latest_qa.get("url") or "unknown")[:120],
+                score=(
+                    f"{score}/100" if score is not None
+                    else f"status {latest_qa.get('status')}"
+                ),
+                when=_local_when(latest_qa.get("finished_at")),
+            )
+        )
+    else:
+        lines.append("- QA: no scans recorded yet.")
+
+    if snapshot:
+        cpu = (snapshot.get("cpu") or {}).get("percent")
+        memory = (snapshot.get("memory") or {}).get("percent")
+        disks = snapshot.get("disks") or []
+        disk_text = ", ".join(
+            f"{disk.get('device')} {disk.get('percent', 0):.0f}% used"
+            for disk in disks[:3]
+        )
+
+        if cpu is not None and memory is not None:
+            lines.append(
+                f"- System: CPU = {cpu:.1f}%; memory = {memory:.1f}%"
+                + (f"; disks = {disk_text}" if disk_text else "")
+                + "."
+            )
+
+    return "\n".join(lines)
+
+
+_context_cache: dict = {"at": 0.0, "text": ""}
+_context_lock = asyncio.Lock()
+
+
+async def _live_context_text() -> str:
+    now = time.monotonic()
+
+    if (
+        _context_cache["text"]
+        and now - _context_cache["at"] < LIVE_CONTEXT_TTL_SECONDS
+    ):
+        return _context_cache["text"]
+
+    async with _context_lock:
+        now = time.monotonic()
+
+        if (
+            _context_cache["text"]
+            and now - _context_cache["at"] < LIVE_CONTEXT_TTL_SECONDS
+        ):
+            return _context_cache["text"]
+
+        data = await _briefing_data(trade_timeout=3)
+        snapshot = None
+
+        try:
+            snapshot = await asyncio.wait_for(
+                asyncio.to_thread(monitor.snapshot), timeout=3
+            )
+        except Exception:
+            pass
+
+        text = _format_live_context(data, snapshot)
+        _context_cache.update({"at": time.monotonic(), "text": text})
+        return text
+
+
+async def _system_prompt_with_context() -> tuple[str, bool]:
+    if not LIVE_CONTEXT_ENABLED:
+        return SYSTEM_PROMPT, False
+
+    try:
+        context = await _live_context_text()
+    except Exception:
+        logger.warning("Live context unavailable", exc_info=True)
+        return SYSTEM_PROMPT, False
+
+    if not context:
+        return SYSTEM_PROMPT, False
+
+    return f"{SYSTEM_PROMPT}\n\n{context}", True
+
+
+@app.get("/api/briefing")
+async def daily_briefing():
+    return await _briefing_data()
 
 
 @app.get("/api/monitor")
@@ -1005,8 +1214,10 @@ async def ai_chat(request: ChatRequest):
         db.get_recent_messages, conversation_id, HISTORY_LIMIT
     )
 
+    system_prompt, context_used = await _system_prompt_with_context()
+
     conversation = _conversation_payload(
-        SYSTEM_PROMPT, history, message
+        system_prompt, history, message
     )
 
     try:
@@ -1046,6 +1257,7 @@ async def ai_chat(request: ChatRequest):
         "requested_provider": request.provider,
         "fallback": bool(notice),
         "notice": notice,
+        "context": context_used,
         "model": model,
         "reply": reply,
         "conversation_id": conversation_id
