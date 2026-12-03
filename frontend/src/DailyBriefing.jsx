@@ -3,6 +3,8 @@ import {
   CalendarDays, RefreshCw, ScanSearch, ShieldAlert, TrendingUp, Workflow
 } from 'lucide-react'
 
+import { apiFetch } from './api'
+
 const MODE_LABELS = {
   sim: 'Simulator',
   alpaca_paper: 'Alpaca paper',
@@ -78,7 +80,7 @@ export default function DailyBriefing({ onNavigate }) {
     setLoading(true)
 
     try {
-      const response = await fetch('/api/briefing')
+      const response = await apiFetch('/api/briefing')
       const payload = await response.json()
 
       if (!response.ok) {

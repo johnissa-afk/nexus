@@ -3,11 +3,13 @@ import {
   Bot, CircleCheck, Download, ScanSearch, Square, Trash2, TriangleAlert
 } from 'lucide-react'
 
+import { apiFetch } from './api'
+
 const SEVERITY_CLASS = { high: 'red', medium: 'amber', low: 'cyan', info: 'muted' }
 const CATEGORIES = ['all', 'security', 'reliability', 'seo', 'accessibility', 'performance']
 
 async function api(path, options) {
-  const response = await fetch(path, options)
+  const response = await apiFetch(path, options)
   const payload = await response.json().catch(() => ({}))
 
   if (!response.ok) {

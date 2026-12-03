@@ -3,12 +3,14 @@ import {
   Activity, Bot, ShieldCheck, ScanSearch, TrendingUp,
   Monitor, Send, Cpu, Wifi, Terminal, Sparkles,
   ChevronDown, CircleDot, Plus, Trash2, Workflow,
-  Database, Download, RotateCcw, Search
+  Database, Download, RotateCcw, Search, LogOut
 } from 'lucide-react'
 
 import NotificationCenter from './Notifications'
 import DailyBriefing from './DailyBriefing'
 import CommandPalette from './CommandPalette'
+import Login from './Login'
+import { apiFetch, setUnauthorizedHandler } from './api'
 
 const SystemMonitor = lazy(() => import('./SystemMonitor'))
 const Automations = lazy(() => import('./Automations'))
@@ -68,13 +70,20 @@ export default function App() {
   const [restoreBusy, setRestoreBusy] = useState(null)
   const [probing, setProbing] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [auth, setAuth] = useState({
+    loading: true,
+    setup: false,
+    authed: false,
+    username: null
+  })
+  const bootedRef = useRef(false)
   const endRef = useRef(null)
 
   async function refreshStatus() {
     try {
       const [health, ai] = await Promise.all([
-        fetch('/api/health'),
-        fetch('/api/ai/status')
+        apiFetch('/api/health'),
+        apiFetch('/api/ai/status')
       ])
 
       if (!health.ok || !ai.ok) {
@@ -93,7 +102,7 @@ export default function App() {
     setProbing(true)
 
     try {
-      const response = await fetch('/api/ai/probe', { method: 'POST' })
+      const response = await apiFetch('/api/ai/probe', { method: 'POST' })
       const data = await response.json()
 
       if (!response.ok) {
@@ -111,7 +120,7 @@ export default function App() {
 
   async function refreshConversations() {
     try {
-      const response = await fetch('/api/conversations')
+      const response = await apiFetch('/api/conversations')
 
       if (!response.ok) return
 
@@ -146,7 +155,7 @@ export default function App() {
     setLoadingConversation(true)
 
     try {
-      const response = await fetch(`/api/conversations/${id}`)
+      const response = await apiFetch(`/api/conversations/${id}`)
       const data = await response.json()
 
       if (!response.ok) {
@@ -178,7 +187,7 @@ export default function App() {
     if (!window.confirm('Delete this conversation permanently?')) return
 
     try {
-      const response = await fetch(`/api/conversations/${conversationId}`, {
+      const response = await apiFetch(`/api/conversations/${conversationId}`, {
         method: 'DELETE'
       })
 
@@ -198,7 +207,7 @@ export default function App() {
 
   async function refreshBackups() {
     try {
-      const response = await fetch('/api/backup')
+      const response = await apiFetch('/api/backup')
 
       if (!response.ok) {
         throw new Error('Backup status unavailable.')
@@ -217,7 +226,7 @@ export default function App() {
     setBackupError(null)
 
     try {
-      const response = await fetch('/api/backup', { method: 'POST' })
+      const response = await apiFetch('/api/backup', { method: 'POST' })
       const data = await response.json()
 
       if (!response.ok) {
@@ -253,7 +262,7 @@ export default function App() {
     setBackupInfo(null)
 
     try {
-      const response = await fetch('/api/backup/restore', {
+      const response = await apiFetch('/api/backup/restore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -279,7 +288,79 @@ export default function App() {
     }
   }
 
+  async function checkAuth() {
+    try {
+      const response = await fetch('/api/auth/status')
+
+      if (!response.ok) throw new Error('Authentication unavailable.')
+
+      const data = await response.json()
+
+      setAuth({
+        loading: false,
+        setup: Boolean(data.setup_required),
+        authed: Boolean(data.authenticated),
+        username: data.username ?? null
+      })
+    } catch {
+      setAuth({
+        loading: false,
+        setup: false,
+        authed: false,
+        username: null
+      })
+    }
+  }
+
+  function clearSessionState() {
+    bootedRef.current = false
+    setAuth({
+      loading: false,
+      setup: false,
+      authed: false,
+      username: null
+    })
+    setMessages([GREETING])
+    setConversationId(null)
+    setConversations([])
+    setBackups([])
+    setStatus(null)
+    setPaletteOpen(false)
+    setView('overview')
+    localStorage.removeItem(STORAGE_KEY)
+  }
+
+  async function signOut() {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' })
+    } catch {
+      // The session is local; clearing the screen matters more than the call.
+    }
+
+    clearSessionState()
+  }
+
+  function signedIn(username) {
+    bootedRef.current = false
+    setAuth({
+      loading: false,
+      setup: false,
+      authed: true,
+      username: username ?? null
+    })
+  }
+
   useEffect(() => {
+    checkAuth()
+  }, [])
+
+  useEffect(() => setUnauthorizedHandler(clearSessionState), [])
+
+  useEffect(() => {
+    if (!auth.authed || bootedRef.current) return
+
+    bootedRef.current = true
+
     async function boot() {
       await Promise.all([
         refreshStatus(),
@@ -295,7 +376,7 @@ export default function App() {
     }
 
     boot()
-  }, [])
+  }, [auth.authed])
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -334,7 +415,7 @@ export default function App() {
     setSending(true)
 
     try {
-      const response = await fetch('/api/ai/chat', {
+      const response = await apiFetch('/api/ai/chat', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -408,6 +489,27 @@ export default function App() {
     return 'unavailable'
   }
 
+  if (auth.loading) {
+    return (
+      <main className="login-screen">
+        <div className="login-boot">
+          <Terminal size={15} />
+          NEXUS / SECURE BOOT
+        </div>
+      </main>
+    )
+  }
+
+  if (!auth.authed) {
+    return (
+      <Login
+        setup={auth.setup}
+        onSignedIn={signedIn}
+        onNeedsSetup={() => setAuth(current => ({ ...current, setup: true }))}
+      />
+    )
+  }
+
   return (
     <main className="app-shell">
       <aside className="sidebar">
@@ -445,12 +547,22 @@ export default function App() {
         </nav>
 
         <div className="sidebar-bottom">
-          <div className="profile-icon">N</div>
-          <div>
-            <b>LOCAL INSTANCE</b>
-            <small>Private workspace</small>
+          <div className="profile-icon">
+            {(auth.username || 'N').slice(0, 1).toUpperCase()}
           </div>
-          <CircleDot size={13} className="green-icon" />
+          <div className="sidebar-user">
+            <b>{auth.username || 'LOCAL INSTANCE'}</b>
+            <small>Signed in</small>
+          </div>
+          <button
+            type="button"
+            className="icon-btn logout-btn"
+            onClick={signOut}
+            title="Sign out"
+            aria-label="Sign out"
+          >
+            <LogOut size={13} />
+          </button>
         </div>
       </aside>
 

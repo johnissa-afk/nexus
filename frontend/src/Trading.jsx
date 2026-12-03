@@ -7,6 +7,8 @@ import {
   TrendingUp, TriangleAlert
 } from 'lucide-react'
 
+import { apiFetch } from './api'
+
 const TABS = ['MARKET', 'TRADE', 'AUTO', 'BACKTEST', 'RISK & MODE']
 const MODE_LABEL = { sim: 'SIMULATOR', alpaca_paper: 'ALPACA PAPER', alpaca_live: 'LIVE · REAL MONEY' }
 const COIN_TICKERS = ['BTC', 'ETH', 'XRP', 'DOGE', 'SOL', 'ADA', 'LTC', 'BNB', 'DOT', 'AVAX', 'SHIB', 'MATIC', 'LINK', 'TRX']
@@ -19,7 +21,7 @@ const num = (value, digits = 2) => (value == null ? '—' : Number(value).toFixe
 const tone = value => (value > 0 ? 'green' : value < 0 ? 'red' : '')
 
 async function api(path, options) {
-  const response = await fetch(path, options)
+  const response = await apiFetch(path, options)
   const payload = await response.json().catch(() => ({}))
 
   if (!response.ok) {

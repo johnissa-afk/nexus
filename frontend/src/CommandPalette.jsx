@@ -4,6 +4,8 @@ import {
   Plus, RefreshCw, Search, MessageSquare, ShieldAlert, ArrowRight
 } from 'lucide-react'
 
+import { apiFetch } from './api'
+
 const MODULES = [
   { view: 'overview', label: 'Overview / JARVIS', hint: 'Chat, briefing, backups', icon: Bot, keywords: 'home chat jarvis briefing' },
   { view: 'automations', label: 'Automation', hint: 'Schedules and runs', icon: Workflow, keywords: 'jobs schedule cron' },
@@ -66,7 +68,7 @@ export default function CommandPalette({
 
     async function load(url, fallback) {
       try {
-        const response = await fetch(url, { signal: controller.signal })
+        const response = await apiFetch(url, { signal: controller.signal })
 
         if (!response.ok) return fallback
 

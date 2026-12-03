@@ -20,7 +20,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from . import automations, db, marketdata, monitor, notifications, oui, providers, qa, security, trading
+from . import auth, automations, db, marketdata, monitor, notifications, oui, providers, qa, security, trading
 
 load_dotenv()
 
@@ -406,6 +406,7 @@ async def _trading_worker() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await asyncio.to_thread(db.init_db)
+    await asyncio.to_thread(auth.init_db)
     await asyncio.to_thread(automations.init_db)
     await asyncio.to_thread(notifications.init_db)
     await asyncio.to_thread(security.init_db)
@@ -472,6 +473,30 @@ ALLOWED_HOSTS = {
 }
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
+AUTH_EXEMPT = {
+    "/api/auth/status",
+    "/api/auth/setup",
+    "/api/auth/login",
+    "/api/auth/logout",
+}
+
+
+def _needs_auth(path: str) -> bool:
+    if not auth.ENABLED:
+        return False
+
+    if path in AUTH_EXEMPT:
+        return False
+
+    return (
+        path.startswith("/api/")
+        or path == "/openapi.json"
+        or path == "/docs"
+        or path.startswith("/docs/")
+        or path == "/redoc"
+        or path.startswith("/redoc/")
+    )
+
 
 def _hostname(value: str | None) -> str | None:
     if not value:
@@ -499,7 +524,165 @@ async def local_guard(request: Request, call_next):
             if (origin and (origin_host is None or origin_host.lower() not in ALLOWED_HOSTS)) or site == "cross-site":
                 return JSONResponse({"detail": "Cross-site request blocked."}, status_code=403)
 
+    if request.method != "OPTIONS" and _needs_auth(request.url.path):
+        user = await asyncio.to_thread(
+            auth.session_user, request.cookies.get(auth.COOKIE_NAME)
+        )
+
+        if user is None:
+            return JSONResponse(
+                {"detail": "Authentication required."},
+                status_code=401,
+                headers={"WWW-Authenticate": "Cookie"},
+            )
+
+        request.state.user = user
+
     return await call_next(request)
+
+
+class AuthSetupBody(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class AuthLoginBody(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class AuthPasswordBody(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        auth.COOKIE_NAME,
+        token,
+        max_age=auth.SESSION_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=auth.COOKIE_SECURE,
+        path="/",
+    )
+
+
+def _auth_payload(token: str | None) -> dict:
+    user = auth.session_user(token)
+
+    return {
+        "auth_enabled": auth.ENABLED,
+        "setup_required": auth.ENABLED and not auth.has_user(),
+        "authenticated": bool(user) or not auth.ENABLED,
+        "username": user["username"] if user else ("local" if not auth.ENABLED else None),
+        "session_hours": auth.SESSION_HOURS,
+    }
+
+
+def _client_key(request: Request, username: str) -> str:
+    client = request.client.host if request.client else "local"
+    return f"{client}:{username.strip().lower()}"
+
+
+@app.get("/api/auth/status")
+async def auth_status(request: Request):
+    return await asyncio.to_thread(
+        _auth_payload, request.cookies.get(auth.COOKIE_NAME)
+    )
+
+
+@app.post("/api/auth/setup")
+async def auth_setup(body: AuthSetupBody, request: Request, response: Response):
+    if not auth.ENABLED:
+        raise _bad_request(ValueError("Authentication is disabled."))
+
+    if await asyncio.to_thread(auth.has_user):
+        raise HTTPException(status_code=409, detail="An account already exists.")
+
+    try:
+        user = await asyncio.to_thread(
+            auth.create_user, body.username, body.password
+        )
+    except ValueError as error:
+        raise _bad_request(error) from error
+
+    token = await asyncio.to_thread(auth.start_session, user["id"])
+    _set_session_cookie(response, token)
+    return {
+        "username": user["username"],
+        "session_hours": auth.SESSION_HOURS,
+    }
+
+
+@app.post("/api/auth/login")
+async def auth_login(body: AuthLoginBody, request: Request, response: Response):
+    if not auth.ENABLED:
+        raise _bad_request(ValueError("Authentication is disabled."))
+
+    if not await asyncio.to_thread(auth.has_user):
+        raise HTTPException(
+            status_code=409,
+            detail="Account setup required.",
+            headers={"X-NEXUS-Setup": "required"},
+        )
+
+    key = _client_key(request, body.username)
+    remaining = auth.retry_after(key)
+
+    if remaining > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many attempts. Try again in {int(remaining) + 1}s.",
+            headers={"Retry-After": str(int(remaining) + 1)},
+        )
+
+    user = await asyncio.to_thread(auth.authenticate, body.username, body.password)
+
+    if user is None:
+        auth.record_failure(key)
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    auth.clear_failures(key)
+    token = await asyncio.to_thread(auth.start_session, user["id"])
+    _set_session_cookie(response, token)
+    return {
+        "username": user["username"],
+        "session_hours": auth.SESSION_HOURS,
+    }
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request, response: Response):
+    await asyncio.to_thread(
+        auth.end_session, request.cookies.get(auth.COOKIE_NAME)
+    )
+    response.delete_cookie(auth.COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/auth/password")
+async def auth_password(body: AuthPasswordBody, request: Request, response: Response):
+    user = getattr(request.state, "user", None)
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    checked = await asyncio.to_thread(
+        auth.authenticate, user["username"], body.current_password
+    )
+
+    if checked is None:
+        raise HTTPException(status_code=401, detail="Current password is incorrect.")
+
+    try:
+        await asyncio.to_thread(auth.update_password, user["id"], body.new_password)
+    except ValueError as error:
+        raise _bad_request(error) from error
+
+    token = await asyncio.to_thread(auth.start_session, user["id"])
+    _set_session_cookie(response, token)
+    return {"ok": True}
 
 
 class ChatRequest(BaseModel):
@@ -770,7 +953,7 @@ async def restore_backup(request: BackupRestore):
         raise HTTPException(500, f"Could not restore the backup: {exc}") from exc
 
     # Re-apply migrations, then reset in-memory module state to the restored data.
-    for module in (db, automations, notifications, security, trading, qa):
+    for module in (db, auth, automations, notifications, security, trading, qa):
         await asyncio.to_thread(module.init_db)
 
     await asyncio.to_thread(

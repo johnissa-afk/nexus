@@ -4,6 +4,8 @@ import {
   ShieldCheck, Sparkles, Square, Trash2, TriangleAlert, Workflow
 } from 'lucide-react'
 
+import { apiFetch } from './api'
+
 const POLL_MS = 15000
 
 const ACTION_LABELS = {
@@ -178,7 +180,7 @@ export default function Automations() {
     inFlight.current = true
 
     try {
-      const response = await fetch('/api/automations')
+      const response = await apiFetch('/api/automations')
       const payload = await response.json()
 
       if (!response.ok) {
@@ -251,7 +253,7 @@ export default function Automations() {
     setBusyFor('create', true)
 
     try {
-      const response = await fetch('/api/automations', {
+      const response = await apiFetch('/api/automations', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -301,7 +303,7 @@ export default function Automations() {
     setBusyFor(id, true)
 
     try {
-      const response = await fetch(`/api/automations/${id}`, {
+      const response = await apiFetch(`/api/automations/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(changes)
@@ -325,7 +327,7 @@ export default function Automations() {
     setBusyFor(id, true)
 
     try {
-      const response = await fetch(`/api/automations/${id}`, {
+      const response = await apiFetch(`/api/automations/${id}`, {
         method: 'DELETE'
       })
 
@@ -347,7 +349,7 @@ export default function Automations() {
     setBusyFor(id, true)
 
     try {
-      const response = await fetch(`/api/automations/${id}/run`, {
+      const response = await apiFetch(`/api/automations/${id}/run`, {
         method: 'POST'
       })
       const payload = await response.json()
@@ -370,7 +372,7 @@ export default function Automations() {
 
   const loadRuns = async id => {
     try {
-      const response = await fetch(`/api/automations/${id}/runs?limit=10`)
+      const response = await apiFetch(`/api/automations/${id}/runs?limit=10`)
       const payload = await response.json()
 
       if (!response.ok) {
@@ -461,7 +463,7 @@ export default function Automations() {
     setBusyFor(automation.id, true)
 
     try {
-      const response = await fetch(`/api/automations/${automation.id}`, {
+      const response = await apiFetch(`/api/automations/${automation.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

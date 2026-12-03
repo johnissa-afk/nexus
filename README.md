@@ -29,6 +29,10 @@ NEXUS is a local-first dashboard with six active modules:
   provider probes and local backups. Arrow keys navigate, Enter runs, Esc closes.
   Matching includes group names, so typing "findings" or "conversations" lists those
   sections even when individual titles differ.
+- Local sign-in gate: first run creates one operator account, passwords are salted
+  PBKDF2-SHA256 hashes, sessions are HttpOnly cookies stored in SQLite, and every API
+  route plus the docs require a signed-in session. Nothing renders until authentication
+  succeeds; sign-out is in the sidebar.
 - System Monitor: live CPU, per-core load, memory, disks, network throughput, and top
   processes, sampled every 3 seconds. Read-only; telemetry stays in memory on this machine.
 - Automation: run allowlisted jobs every N minutes, on chosen weekdays at a fixed
@@ -101,10 +105,28 @@ uvicorn app.main:app --reload
 ```
 
 Backend: http://127.0.0.1:8000  
-API docs: http://127.0.0.1:8000/docs  
-Health check: http://127.0.0.1:8000/api/health
+API docs: http://127.0.0.1:8000/docs (after signing in)  
+Health check: http://127.0.0.1:8000/api/health (after signing in)
 
 Run the backend as administrator for complete process names in security scans.
+
+### First run
+
+The first time you open the dashboard it asks you to create the local operator
+account. Choose a username and a password of at least 8 characters. The password
+is salted and hashed with PBKDF2-SHA256 before it is written to SQLite; the
+plaintext is never stored or logged. Every API route, `/docs`, and `/openapi.json`
+then requires a valid session cookie, so the dashboard shows a sign-in form and no
+data until you authenticate. Sessions last 24 hours by default and can be ended
+with the sign-out button at the bottom of the sidebar.
+
+To reset a forgotten account (this removes the login, not your dashboard data),
+stop the backend and run:
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m app.auth reset --yes
+```
+The next page load returns to first-run setup.
 
 ### Frontend
 Open a **second** PowerShell window:
@@ -130,9 +152,18 @@ cd backend
 Tests use a throwaway database under the system temp folder; they never touch
 `backend/data/nexus.db`. Coverage includes the trading risk engine and order
 status alerts, schedule parsing and automation allowlisting, backup/restore
-guards, and ARP/OUI parsing.
+guards, the authentication gate (hashing, sessions, throttle, password
+rotation), and ARP/OUI parsing.
 
 ## Key endpoints
+
+All `/api` routes require a signed-in session unless noted.
+
+**Auth**
+- `GET /api/auth/status` — public: whether setup is needed and whether this browser is signed in
+- `POST /api/auth/setup` — public, first run only: create the single local account
+- `POST /api/auth/login`, `POST /api/auth/logout` — public session start/end
+- `POST /api/auth/password` — signed-in: change the password and rotate sessions
 
 **Core**
 - `GET /api/health` — service status and version
@@ -209,6 +240,12 @@ JARVIS context:
 - `JARVIS_CONTEXT_TTL_SECONDS=60` — how long that snapshot is cached
 - `JARVIS_SYSTEM_PROMPT` — optional full prompt override; live context is still
   appended when enabled
+
+Sign-in:
+- `NEXUS_AUTH_ENABLED=true` — require the local operator login; set to `false`
+  only for a trusted machine you deliberately want open
+- `NEXUS_SESSION_HOURS=24` — how long a sign-in lasts
+- `NEXUS_COOKIE_SECURE=false` — set to `true` only behind HTTPS
 
 Automation:
 - `AUTOMATIONS_ENABLED=true` — global kill switch for scheduled jobs

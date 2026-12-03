@@ -8,6 +8,8 @@ import {
   RefreshCw, ServerCog, TriangleAlert, CircleCheck, ArrowDown, ArrowUp
 } from 'lucide-react'
 
+import { apiFetch } from './api'
+
 const POLL_MS = 3000
 const MAX_SAMPLES = 60
 
@@ -56,7 +58,7 @@ export default function SystemMonitor() {
     inFlight.current = true
 
     try {
-      const response = await fetch('/api/monitor')
+      const response = await apiFetch('/api/monitor')
       const payload = await response.json()
 
       if (!response.ok) {

@@ -4,6 +4,8 @@ import {
   ShieldAlert, ShieldCheck, TriangleAlert
 } from 'lucide-react'
 
+import { apiFetch } from './api'
+
 const SEVERITY_CLASS = { high: 'red', medium: 'amber', low: 'cyan', info: 'muted' }
 
 function formatWhen(value) {
@@ -14,7 +16,7 @@ function formatWhen(value) {
 }
 
 async function api(path, options) {
-  const response = await fetch(path, options)
+  const response = await apiFetch(path, options)
   const payload = await response.json().catch(() => ({}))
 
   if (!response.ok) {

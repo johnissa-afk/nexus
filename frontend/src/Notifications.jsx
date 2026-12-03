@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Bell, BellOff, Eraser, RefreshCw, Send } from 'lucide-react'
 
+import { apiFetch } from './api'
+
 const MODULES = [
   { key: 'automation', label: 'Automation' },
   { key: 'security', label: 'Security' },
@@ -38,7 +40,7 @@ export default function NotificationCenter() {
 
   const load = useCallback(async () => {
     try {
-      const response = await fetch('/api/notifications?limit=20')
+      const response = await apiFetch('/api/notifications?limit=20')
       const data = await response.json()
 
       if (!response.ok) {
@@ -65,7 +67,7 @@ export default function NotificationCenter() {
     setError(null)
 
     try {
-      const response = await fetch('/api/notifications/settings', {
+      const response = await apiFetch('/api/notifications/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch)
@@ -89,7 +91,7 @@ export default function NotificationCenter() {
     setNotice(null)
 
     try {
-      const response = await fetch('/api/notifications/test', {
+      const response = await apiFetch('/api/notifications/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ module: 'system' })
@@ -115,7 +117,7 @@ export default function NotificationCenter() {
     setNotice(null)
 
     try {
-      const response = await fetch('/api/notifications', { method: 'DELETE' })
+      const response = await apiFetch('/api/notifications', { method: 'DELETE' })
 
       if (!response.ok) {
         throw new Error('Could not clear notification history.')
