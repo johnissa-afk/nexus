@@ -986,7 +986,11 @@ def get_scan(scan_id: str) -> dict | None:
 
 def list_scans(limit: int = 25) -> list[dict]:
     with connection() as conn:
-        rows = conn.execute("SELECT id, url, status, score, started_at FROM qa_scans ORDER BY started_at DESC LIMIT ?", (limit,)).fetchall()
+        rows = conn.execute(
+            "SELECT id, url, status, score, started_at, finished_at "
+            "FROM qa_scans ORDER BY started_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
 
     return [dict(row) for row in rows]
 

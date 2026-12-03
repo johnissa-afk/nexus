@@ -66,6 +66,10 @@ NEXUS is a local-first dashboard with six active modules:
   Settings persist in SQLite; `NOTIFICATIONS_ENABLED` and
   `TRADING_NOTIFICATIONS` only seed the defaults on first run. Suppression never
   stops the underlying action.
+- Daily briefing: an Overview card with open security findings, the next
+  scheduled job, portfolio equity/day P&L and positions, and the latest QA score.
+  Each tile opens its module; the card refreshes every minute and on demand.
+  Trading data has an 8-second timeout so a slow broker never stalls the page.
 
 ## Requirements
 - Windows 11
@@ -124,6 +128,7 @@ guards, and ARP/OUI parsing.
 - `GET /api/health` — service status and version
 - `GET /api/ai/status` — cached provider health (ready, missing key, quota, auth, network)
 - `POST /api/ai/probe` — force a live check of every AI engine
+- `GET /api/briefing` — combined security, automation, trading, and QA snapshot
 - `GET /api/ai/status` — which providers are configured/reachable
 - `POST /api/ai/chat` — send a message; creates a conversation if `conversation_id` is omitted
 - `GET /api/conversations`, `GET /api/conversations/{id}`, `DELETE /api/conversations/{id}`

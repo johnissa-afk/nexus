@@ -639,6 +639,22 @@ def list_runs(automation_id: str, limit: int = 10) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def next_scheduled() -> dict | None:
+    """The enabled job that will run next, or None."""
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT id, name, action, next_run_at
+              FROM automations
+             WHERE enabled = 1 AND authorized = 1 AND next_run_at IS NOT NULL
+             ORDER BY next_run_at
+             LIMIT 1
+            """
+        ).fetchone()
+
+    return dict(row) if row else None
+
+
 def stats() -> dict:
     with connection() as conn:
         automations = conn.execute(

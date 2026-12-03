@@ -611,6 +611,123 @@ button, input, select {
   }
 }
 
+/* ------------------------------------------------------ daily briefing */
+
+.briefing-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  border: 1px solid #25354b;
+  border-radius: 12px;
+  background: linear-gradient(145deg, #101a29, #0b111c);
+}
+
+.briefing-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.briefing-header h3 {
+  margin: 6px 0 4px;
+  font-size: 15px;
+}
+
+.briefing-header p {
+  margin: 0;
+  font-size: 11px;
+}
+
+.briefing-header .ghost-btn {
+  flex-shrink: 0;
+  padding: 5px 9px;
+  font-size: 9px;
+}
+
+.briefing-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.briefing-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 11px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  background: #0c1521;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.briefing-card:hover {
+  border-color: #36506d;
+  background: #0f1a28;
+}
+
+.briefing-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #7f93ab;
+  font: 9px monospace;
+  letter-spacing: 0.06em;
+}
+
+.briefing-card-top .status-dot {
+  margin-left: auto;
+}
+
+.briefing-card strong {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+
+.briefing-card strong.briefing-name {
+  font-size: 13px;
+}
+
+.briefing-card small {
+  color: var(--text-dim);
+  font-size: 9.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.briefing-foot {
+  margin-top: auto;
+  padding-top: 4px;
+  color: #586b83;
+  font: 8.5px monospace;
+  letter-spacing: 0.02em;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 900px) {
+  .briefing-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .briefing-header {
+    flex-direction: column;
+  }
+}
+
+@media (max-width: 560px) {
+  .briefing-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* --------------------------------------------------- notification center */
 
 .notification-panel {

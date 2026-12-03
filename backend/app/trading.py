@@ -1290,6 +1290,44 @@ async def run_backtest(strategy, params, symbols, range_, allow_short, cost_pct)
 # ------------------------------------------------------------------- status
 
 
+async def briefing() -> dict:
+    """Lightweight snapshot for the Overview briefing (no order activity)."""
+    broker = current_broker()
+    out = {
+        "mode": _mode,
+        "equity": None,
+        "day_pnl": None,
+        "day_pnl_pct": None,
+        "open_positions": 0,
+        "open_orders": len([
+            order for order in list_orders(25)
+            if order["status"] in ("new", "accepted", "pending_new", "partially_filled", "held")
+        ]),
+        "kill_engaged": get_kill()["engaged"],
+        "market_open": None,
+        "error": None,
+    }
+
+    try:
+        account = await broker.account()
+        positions = await broker.positions()
+        equity = account["equity"]
+        baseline = _day_baseline(
+            broker.name, equity, account.get("last_equity")
+        )
+        out.update({
+            "equity": round(equity, 2),
+            "day_pnl": round(equity - baseline, 2),
+            "day_pnl_pct": round((equity - baseline) / baseline * 100, 2) if baseline else None,
+            "open_positions": len(positions),
+            "market_open": await broker.clock(),
+        })
+    except Exception as error:
+        out["error"] = f"{type(error).__name__}: {error}"
+
+    return out
+
+
 async def status() -> dict:
     broker = current_broker()
     out = {"mode": _mode, "modes": availability(), "live_enabled": live_enabled(), "kill": get_kill(),

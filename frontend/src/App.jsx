@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 
 import NotificationCenter from './Notifications'
+import DailyBriefing from './DailyBriefing'
 
 const SystemMonitor = lazy(() => import('./SystemMonitor'))
 const Automations = lazy(() => import('./Automations'))
@@ -516,6 +517,8 @@ export default function App() {
               <small>Stored locally in SQLite</small>
             </div>
           </section>
+
+          <DailyBriefing onNavigate={setView} />
 
           <div className="section-heading">
             <div>

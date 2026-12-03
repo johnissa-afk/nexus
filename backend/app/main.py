@@ -860,6 +860,67 @@ async def ai_probe():
     return await _ai_status_payload(force=True)
 
 
+@app.get("/api/briefing")
+async def daily_briefing():
+    security_data, automation_stats, next_job, qa_scans = await asyncio.gather(
+        asyncio.to_thread(security.overview),
+        asyncio.to_thread(automations.stats),
+        asyncio.to_thread(automations.next_scheduled),
+        asyncio.to_thread(qa.list_scans, 1),
+    )
+
+    try:
+        trade = await asyncio.wait_for(trading.briefing(), timeout=8)
+    except asyncio.TimeoutError:
+        trade = {
+            "mode": trading.current_mode(),
+            "equity": None,
+            "day_pnl": None,
+            "day_pnl_pct": None,
+            "open_positions": 0,
+            "open_orders": 0,
+            "kill_engaged": trading.get_kill()["engaged"],
+            "market_open": None,
+            "error": "Trading account timed out.",
+        }
+
+    counts = security_data.get("open_counts") or {}
+    latest_qa = qa_scans[0] if qa_scans else None
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "security": {
+            "open_total": security_data.get("open_total", 0),
+            "high": counts.get("high", 0),
+            "medium": counts.get("medium", 0),
+            "untrusted_devices": security_data.get("untrusted_devices", 0),
+            "device_count": security_data.get("device_count", 0),
+            "last_scan_at": (
+                (security_data.get("last_scan") or {}).get("finished_at")
+                or (security_data.get("last_scan") or {}).get("started_at")
+            ),
+        },
+        "automation": {
+            **automation_stats,
+            "engine_enabled": AUTOMATIONS_ENABLED,
+            "next": next_job,
+        },
+        "trading": trade,
+        "qa": {
+            "latest": (
+                {
+                    "id": latest_qa["id"],
+                    "url": latest_qa["url"],
+                    "status": latest_qa["status"],
+                    "score": latest_qa["score"],
+                    "finished_at": latest_qa.get("finished_at"),
+                }
+                if latest_qa else None
+            )
+        },
+    }
+
+
 @app.get("/api/monitor")
 async def monitor_snapshot():
     snapshot = await asyncio.to_thread(monitor.snapshot)
