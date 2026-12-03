@@ -34,6 +34,11 @@ _last_cpu_times_percpu = None
 _proc_prev: dict[int, tuple[float, float]] = {}
 _prev_pruned_at = 0.0
 
+_quick_lock = threading.Lock()
+_quick_at = None
+_quick_cpu_times = None
+_quick_net = None
+
 
 def _mb(value: float) -> float:
     return round(value / (1024 * 1024), 1)
@@ -331,6 +336,60 @@ def snapshot() -> dict:
                 "recv_per_sec": net_rates["bytes_recv"],
             },
             "processes": processes,
+        }
+
+
+def quick_snapshot() -> dict:
+    """CPU, memory, disks, and network without the process walk.
+
+    The full snapshot enumerates every process, which can take seconds. Chat
+    context only needs headline numbers, so this uses delta samples with its
+    own baseline and returns in well under a second.
+    """
+    global _quick_at, _quick_cpu_times, _quick_net
+
+    with _quick_lock:
+        if _quick_at is None:
+            # First call: take a short paired sample so the values are real.
+            started = time.monotonic()
+            prior_cpu = psutil.cpu_times()
+            prior_net = psutil.net_io_counters()
+            time.sleep(0.2)
+            cpu_times = psutil.cpu_times()
+            net = psutil.net_io_counters()
+            elapsed = time.monotonic() - started
+            cpu = _cpu_usage(cpu_times, prior_cpu)
+            net_rates = _rates(
+                net, prior_net, elapsed, ("bytes_sent", "bytes_recv")
+            )
+        else:
+            now = time.monotonic()
+            cpu_times = psutil.cpu_times()
+            net = psutil.net_io_counters()
+            elapsed = now - _quick_at
+            cpu = _cpu_usage(cpu_times, _quick_cpu_times)
+            net_rates = _rates(
+                net, _quick_net, elapsed, ("bytes_sent", "bytes_recv")
+            )
+
+        _quick_at = time.monotonic()
+        _quick_cpu_times = cpu_times
+        _quick_net = net
+
+        memory = psutil.virtual_memory()
+
+        return {
+            "cpu": {"percent": cpu},
+            "memory": {
+                "percent": memory.percent,
+                "used": memory.used,
+                "total": memory.total,
+            },
+            "disks": _disks(),
+            "network": {
+                "sent_per_sec": net_rates["bytes_sent"],
+                "recv_per_sec": net_rates["bytes_recv"],
+            },
         }
 
 

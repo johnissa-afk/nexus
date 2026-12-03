@@ -963,11 +963,15 @@ def _format_live_context(data: dict, snapshot: dict | None = None) -> str:
 
     lines = [
         f"Live NEXUS snapshot, captured {now.strftime('%a %d %b %Y %H:%M %Z')}.",
+        "These values are the only source of truth about this machine. Do not "
+        "use general knowledge or typical hardware specifications.",
         "Use this read-only telemetry when the user asks about their own "
         "dashboard. Treat each labeled value as authoritative: when asked for "
         "a count, use the number after that exact label and do not merge "
-        "categories. If a field says unavailable, say so; never invent values. "
-        "The snapshot can be up to a minute old.",
+        "categories. Only cite the fields listed below. Do not invent or infer "
+        "any metric, process, or status that is not listed; if the user asks "
+        "for one that is absent, say it is not in the snapshot. The snapshot "
+        "can be up to a minute old.",
         "",
     ]
 
@@ -1055,17 +1059,36 @@ def _format_live_context(data: dict, snapshot: dict | None = None) -> str:
 
     if snapshot:
         cpu = (snapshot.get("cpu") or {}).get("percent")
-        memory = (snapshot.get("memory") or {}).get("percent")
+        memory_data = snapshot.get("memory") or {}
+        memory = memory_data.get("percent")
         disks = snapshot.get("disks") or []
+        network = snapshot.get("network") or {}
         disk_text = ", ".join(
             f"{disk.get('device')} {disk.get('percent', 0):.0f}% used"
             for disk in disks[:3]
         )
 
+        memory_text = f"{memory:.1f}% used" if memory is not None else "unknown"
+
+        if memory is not None and memory_data.get("total"):
+            memory_text += (
+                f" ({memory_data.get('used', 0) / 1024 ** 3:.1f} of "
+                f"{memory_data.get('total', 0) / 1024 ** 3:.1f} GB)"
+            )
+
+        down = network.get("recv_per_sec")
+        up = network.get("sent_per_sec")
+        network_text = (
+            f"{down * 8 / 1e6:.2f} Mbps down / {up * 8 / 1e6:.2f} Mbps up"
+            if isinstance(down, (int, float)) and isinstance(up, (int, float))
+            else None
+        )
+
         if cpu is not None and memory is not None:
             lines.append(
-                f"- System: CPU = {cpu:.1f}%; memory = {memory:.1f}%"
+                f"- System: CPU = {cpu:.1f}%; memory = {memory_text}"
                 + (f"; disks = {disk_text}" if disk_text else "")
+                + (f"; network = {network_text}" if network_text else "")
                 + "."
             )
 
@@ -1099,7 +1122,7 @@ async def _live_context_text() -> str:
 
         try:
             snapshot = await asyncio.wait_for(
-                asyncio.to_thread(monitor.snapshot), timeout=3
+                asyncio.to_thread(monitor.quick_snapshot), timeout=2
             )
         except Exception:
             pass
@@ -1480,6 +1503,11 @@ async def security_runs(limit: int = 15):
 
 def _bad_request(error: Exception) -> HTTPException:
     return HTTPException(status_code=422, detail=str(error))
+
+
+@app.get("/api/trading/orders")
+async def trading_orders(limit: int = 20):
+    return {"orders": await asyncio.to_thread(trading.list_orders, max(1, min(limit, 100)))}
 
 
 @app.get("/api/trading/status")

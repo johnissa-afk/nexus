@@ -51,8 +51,13 @@ def sample_data():
 def test_context_includes_each_module_and_is_read_only():
     snapshot = {
         "cpu": {"percent": 12.3},
-        "memory": {"percent": 44.0},
+        "memory": {
+            "percent": 44.0,
+            "used": 4 * 1024 ** 3,
+            "total": 8 * 1024 ** 3,
+        },
         "disks": [{"device": "C:", "percent": 60.2}],
+        "network": {"recv_per_sec": 125000, "sent_per_sec": 0},
     }
 
     text = main._format_live_context(sample_data(), snapshot)
@@ -70,6 +75,8 @@ def test_context_includes_each_module_and_is_read_only():
     assert "latest score = 88/100" in text
     assert "example.test" in text
     assert "CPU = 12.3%" in text
+    assert "memory = 44.0% used (4.0 of 8.0 GB)" in text
+    assert "1.00 Mbps down / 0.00 Mbps up" in text
     assert "C: 60% used" in text
 
 

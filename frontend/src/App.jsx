@@ -3,11 +3,12 @@ import {
   Activity, Bot, ShieldCheck, ScanSearch, TrendingUp,
   Monitor, Send, Cpu, Wifi, Terminal, Sparkles,
   ChevronDown, CircleDot, Plus, Trash2, Workflow,
-  Database, Download, RotateCcw
+  Database, Download, RotateCcw, Search
 } from 'lucide-react'
 
 import NotificationCenter from './Notifications'
 import DailyBriefing from './DailyBriefing'
+import CommandPalette from './CommandPalette'
 
 const SystemMonitor = lazy(() => import('./SystemMonitor'))
 const Automations = lazy(() => import('./Automations'))
@@ -66,6 +67,7 @@ export default function App() {
   const [backupError, setBackupError] = useState(null)
   const [restoreBusy, setRestoreBusy] = useState(null)
   const [probing, setProbing] = useState(false)
+  const [paletteOpen, setPaletteOpen] = useState(false)
   const endRef = useRef(null)
 
   async function refreshStatus() {
@@ -299,6 +301,23 @@ export default function App() {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, sending])
 
+  useEffect(() => {
+    function onKeyDown(event) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setPaletteOpen(current => !current)
+        return
+      }
+
+      if (event.key === 'Escape') {
+        setPaletteOpen(false)
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
   async function sendMessage(e) {
     e.preventDefault()
 
@@ -447,6 +466,15 @@ export default function App() {
                     : view === 'qa' ? 'QA SCANNER' : 'OVERVIEW'}</b>
           </div>
           <div className="top-status">
+            <button
+              type="button"
+              className="palette-trigger"
+              onClick={() => setPaletteOpen(true)}
+              title="Search NEXUS (Ctrl+K)"
+            >
+              <Search size={12} /> SEARCH <kbd>CTRL K</kbd>
+            </button>
+            <span className="top-divider" />
             <span className={apiState === "online" ? "status-dot green" : "status-dot red"} />
             API {apiState.toUpperCase()}
             <span className="top-divider" />
@@ -800,6 +828,23 @@ export default function App() {
           </footer>
         </div>
       </section>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={next => setView(next)}
+        onNewChat={() => {
+          setView('overview')
+
+          if (!sending) startNewChat()
+        }}
+        onOpenConversation={id => {
+          setView('overview')
+          openConversation(id)
+        }}
+        onProbe={probeProviders}
+        onBackup={createBackup}
+      />
     </main>
   )
 }

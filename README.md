@@ -24,6 +24,11 @@ NEXUS is a local-first dashboard with six active modules:
   and can be disabled with `JARVIS_LIVE_CONTEXT=false`.
 - Conversations and messages persisted locally in SQLite (`backend/data/nexus.db`).
 - Conversation picker, new-chat, and delete controls in the JARVIS panel.
+- Command palette (`Ctrl+K` or the SEARCH button): jump to any module, start a chat,
+  reopen a recent conversation, search open findings, and run safe actions such as
+  provider probes and local backups. Arrow keys navigate, Enter runs, Esc closes.
+  Matching includes group names, so typing "findings" or "conversations" lists those
+  sections even when individual titles differ.
 - System Monitor: live CPU, per-core load, memory, disks, network throughput, and top
   processes, sampled every 3 seconds. Read-only; telemetry stays in memory on this machine.
 - Automation: run allowlisted jobs every N minutes, on chosen weekdays at a fixed
@@ -164,7 +169,7 @@ guards, and ARP/OUI parsing.
 - `GET /api/qa/scans/{id}/report.html|.md` — export a report
 
 **Trading**
-- `GET /api/trading/status`, `POST /api/trading/mode`
+- `GET /api/trading/status`, `GET /api/trading/orders?limit=20`, `POST /api/trading/mode`
 - `POST /api/trading/test-connection` — read-only broker check (sim, paper, or live)
 - `POST /api/trading/kill`, `PUT /api/trading/limits`
 - `GET /api/trading/watchlist`, `POST/DELETE /api/trading/watchlist/{symbol}`
