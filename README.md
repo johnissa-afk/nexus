@@ -31,8 +31,10 @@ NEXUS is a local-first dashboard with six active modules:
   sections even when individual titles differ.
 - Local sign-in gate: first run creates one operator account, passwords are salted
   PBKDF2-SHA256 hashes, sessions are HttpOnly cookies stored in SQLite, and every API
-  route plus the docs require a signed-in session. Nothing renders until authentication
-  succeeds; sign-out is in the sidebar.
+  route plus the docs require a signed-in session. Windows Hello can be enrolled from
+  Account &amp; Security and used on the login screen through WebAuthn, with the
+  password kept as fallback. Nothing renders until authentication succeeds; sign-out
+  is in the sidebar.
 - System Monitor: live CPU, per-core load, memory, disks, network throughput, and top
   processes, sampled every 3 seconds. Read-only; telemetry stays in memory on this machine.
 - Automation: run allowlisted jobs every N minutes, on chosen weekdays at a fixed
@@ -128,6 +130,19 @@ cd backend
 ```
 The next page load returns to first-run setup.
 
+### Windows Hello
+
+After signing in, open **Account & security** at the bottom of the sidebar and
+choose **Enable Windows Hello**. Windows asks for the PIN or biometric already
+configured on this PC, and NEXUS stores only the public credential — never the
+PIN. The login screen then offers **Sign in with Windows Hello**, while the
+password form stays available as fallback.
+
+Windows Hello requires the browser origin to be `http://localhost:5173`.
+WebAuthn does not permit IP-address relying parties, so `127.0.0.1` shows an
+origin error by design. It also needs a Windows profile with Hello configured
+and a TPM-backed environment; some RDP sessions and VMs cannot enroll.
+
 ### Frontend
 Open a **second** PowerShell window:
 ```powershell
@@ -164,6 +179,9 @@ All `/api` routes require a signed-in session unless noted.
 - `POST /api/auth/setup` — public, first run only: create the single local account
 - `POST /api/auth/login`, `POST /api/auth/logout` — public session start/end
 - `POST /api/auth/password` — signed-in: change the password and rotate sessions
+- `GET /api/auth/webauthn/login/options`, `POST /api/auth/webauthn/login/verify` — public Windows Hello sign-in
+- `POST /api/auth/webauthn/register/options|verify` — signed-in Windows Hello enrollment
+- `GET /api/auth/webauthn/credentials`, `DELETE /api/auth/webauthn/credentials/{id}` — manage enrolled credentials
 
 **Core**
 - `GET /api/health` — service status and version
@@ -247,6 +265,12 @@ Sign-in:
 - `NEXUS_SESSION_HOURS=24` — how long a sign-in lasts
 - `NEXUS_COOKIE_SECURE=false` — set to `true` only behind HTTPS
 
+Windows Hello:
+- `NEXUS_WEBAUTHN_ENABLED=true` — allow WebAuthn platform-authenticator enrollment
+- `NEXUS_WEBAUTHN_RP_ID=localhost` — relying-party ID; must match the browser host
+- `NEXUS_WEBAUTHN_RP_NAME=NEXUS` — name shown by Windows
+- `NEXUS_WEBAUTHN_ORIGINS=http://localhost:5173,http://localhost:8000` — accepted origins
+
 Automation:
 - `AUTOMATIONS_ENABLED=true` — global kill switch for scheduled jobs
 - `AUTOMATION_TICK_SECONDS=15` — scheduler check interval
@@ -329,6 +353,10 @@ NEXUS/
   plain text in `backend/data/nexus.db` on this machine. Delete that file while the
   backend is stopped to reset local state. Backup copies contain exactly the same
   data, so keep `backend/data/backups` as private as the database itself.
+- Login passwords are stored only as salted PBKDF2-SHA256 hashes. Windows Hello
+  enrollment stores a public key and signature counter, not the PIN or biometric.
+  WebAuthn challenges are single-use, expire after 5 minutes, and are verified
+  against `localhost`; use `http://localhost:5173`, not `127.0.0.1`.
 - Desktop notifications are advisory only. They use the Windows toast API through
   PowerShell and never change system state; failures are logged and otherwise ignored.
 - Keep `.env` private; do not commit it.

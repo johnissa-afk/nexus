@@ -1,5 +1,9 @@
 import { useState } from 'react'
-import { Eye, EyeOff, LockKeyhole, ShieldCheck, Terminal } from 'lucide-react'
+import {
+  Eye, EyeOff, Fingerprint, LockKeyhole, ShieldCheck, Terminal
+} from 'lucide-react'
+
+import { loginWithWindowsHello, supportsWindowsHello } from './webauthn'
 
 function errorText(data, status) {
   if (typeof data?.detail === 'string') return data.detail
@@ -13,13 +17,31 @@ function errorText(data, status) {
     : 'Sign-in failed. Check your details and try again.'
 }
 
-export default function Login({ setup, onSignedIn, onNeedsSetup }) {
+export default function Login({ setup, onSignedIn, onNeedsSetup, helloAvailable }) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [visible, setVisible] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [helloBusy, setHelloBusy] = useState(false)
   const [error, setError] = useState(null)
+  const canHello = Boolean(helloAvailable && supportsWindowsHello())
+
+  async function useHello() {
+    if (busy || helloBusy) return
+
+    setError(null)
+    setHelloBusy(true)
+
+    try {
+      const data = await loginWithWindowsHello()
+      onSignedIn?.(data.username)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setHelloBusy(false)
+    }
+  }
 
   async function submit(event) {
     event.preventDefault()
@@ -93,6 +115,21 @@ export default function Login({ setup, onSignedIn, onNeedsSetup }) {
           </p>
         </div>
 
+        {!setup && canHello && (
+          <div className="login-hello-block">
+            <button
+              type="button"
+              className="login-hello"
+              onClick={useHello}
+              disabled={busy || helloBusy}
+            >
+              <Fingerprint size={16} />
+              {helloBusy ? 'WAITING FOR WINDOWS...' : 'SIGN IN WITH WINDOWS HELLO'}
+            </button>
+            <div className="login-divider"><span>OR USE PASSWORD</span></div>
+          </div>
+        )}
+
         <form className="login-form" onSubmit={submit}>
           <label>
             <span>USERNAME</span>
@@ -153,7 +190,7 @@ export default function Login({ setup, onSignedIn, onNeedsSetup }) {
 
           {error && <div className="login-error" role="alert">{error}</div>}
 
-          <button type="submit" className="login-submit" disabled={busy}>
+          <button type="submit" className="login-submit" disabled={busy || helloBusy}>
             {busy
               ? 'VERIFYING...'
               : setup ? 'CREATE ACCOUNT' : 'UNLOCK DASHBOARD'}

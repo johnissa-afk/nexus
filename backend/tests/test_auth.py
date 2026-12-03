@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import httpx
 
@@ -189,3 +190,193 @@ async def disabled_scenario(monkeypatch):
 
 def test_auth_can_be_disabled(monkeypatch):
     run(lambda: disabled_scenario(monkeypatch))
+
+
+async def sign_in(client):
+    db.init_db()
+    auth.init_db()
+    auth.reset_throttle()
+    await client.post(
+        "/api/auth/setup",
+        json={"username": "operator", "password": "correct-horse-9"},
+    )
+
+
+async def options_scenario():
+    db.init_db()
+    auth.init_db()
+
+    async with make_client() as client:
+        blocked = await client.post("/api/auth/webauthn/register/options")
+        assert blocked.status_code == 401
+
+        no_credentials = await client.get("/api/auth/webauthn/login/options")
+        assert no_credentials.status_code == 422
+
+        await sign_in(client)
+
+        started = await client.post("/api/auth/webauthn/register/options")
+        assert started.status_code == 200
+        payload = started.json()
+        options = payload["options"]
+
+        assert payload["challenge_id"]
+        assert options["rp"]["id"] == "localhost"
+        assert options["challenge"]
+        assert options["user"]["name"] == "operator"
+        assert options["authenticatorSelection"]["authenticatorAttachment"] == "platform"
+        assert options["authenticatorSelection"]["userVerification"] == "required"
+        assert options["excludeCredentials"] == []
+
+        listed = await client.get("/api/auth/webauthn/credentials")
+        assert listed.status_code == 200
+        assert listed.json()["credentials"] == []
+
+
+def test_webauthn_options_and_session_gate():
+    run(options_scenario)
+
+
+async def registration_scenario(monkeypatch):
+    db.init_db()
+    auth.init_db()
+    auth.reset_throttle()
+
+    credential_id = b"\x11\x22\x33\x44"
+    monkeypatch.setattr(
+        auth,
+        "verify_registration_response",
+        lambda **_: SimpleNamespace(
+            credential_id=credential_id,
+            credential_public_key=b"public-key-bytes",
+            sign_count=0,
+        ),
+    )
+
+    async with make_client() as client:
+        await sign_in(client)
+        started = (await client.post("/api/auth/webauthn/register/options")).json()
+
+        verified = await client.post(
+            "/api/auth/webauthn/register/verify",
+            json={
+                "challenge_id": started["challenge_id"],
+                "credential": {
+                    "id": auth._b64url(credential_id),
+                    "rawId": auth._b64url(credential_id),
+                    "type": "public-key",
+                    "response": {"transports": ["internal"]},
+                },
+                "label": "This PC",
+            },
+        )
+
+        assert verified.status_code == 200
+        credentials = verified.json()["credentials"]
+        assert len(credentials) == 1
+        assert credentials[0]["label"] == "This PC"
+
+        stored = auth._get_credential(auth._b64url(credential_id))
+        assert stored["public_key"] == b"public-key-bytes"
+        assert stored["user_id"] == 1
+
+        login = await client.get("/api/auth/webauthn/login/options")
+        assert login.status_code == 200
+        allow = login.json()["options"]["allowCredentials"]
+        assert allow[0]["id"] == auth._b64url(credential_id)
+
+        status = (await client.get("/api/auth/status")).json()
+        assert status["webauthn_credentials"] == 1
+        assert status["authenticated"] is True
+
+
+def test_webauthn_registration_stores_credential(monkeypatch):
+    run(lambda: registration_scenario(monkeypatch))
+
+
+async def authentication_scenario(monkeypatch):
+    db.init_db()
+    auth.init_db()
+    auth.reset_throttle()
+    credential_id = b"\xaa\xbb\xcc\xdd"
+
+    monkeypatch.setattr(
+        auth,
+        "verify_registration_response",
+        lambda **_: SimpleNamespace(
+            credential_id=credential_id,
+            credential_public_key=b"public-key-bytes",
+            sign_count=0,
+        ),
+    )
+
+    async with make_client() as client:
+        await sign_in(client)
+        started = (await client.post("/api/auth/webauthn/register/options")).json()
+        await client.post(
+            "/api/auth/webauthn/register/verify",
+            json={
+                "challenge_id": started["challenge_id"],
+                "credential": {
+                    "id": auth._b64url(credential_id),
+                    "rawId": auth._b64url(credential_id),
+                    "type": "public-key",
+                    "response": {"transports": ["internal"]},
+                },
+            },
+        )
+        await client.post("/api/auth/logout")
+        assert (await client.get("/api/health")).status_code == 401
+
+        monkeypatch.setattr(
+            auth,
+            "verify_authentication_response",
+            lambda **_: SimpleNamespace(new_sign_count=7),
+        )
+
+        begin = await client.get("/api/auth/webauthn/login/options")
+        assert begin.status_code == 200
+        challenge_id = begin.json()["challenge_id"]
+
+        assertion = {
+            "id": auth._b64url(credential_id),
+            "rawId": auth._b64url(credential_id),
+            "type": "public-key",
+            "response": {},
+        }
+
+        unknown = await client.post(
+            "/api/auth/webauthn/login/verify",
+            json={
+                "challenge_id": challenge_id,
+                "credential": {
+                    **assertion,
+                    "rawId": auth._b64url(b"unknown-credential"),
+                },
+            },
+        )
+        assert unknown.status_code == 422
+
+        begin = await client.get("/api/auth/webauthn/login/options")
+        challenge_id = begin.json()["challenge_id"]
+        signed_in = await client.post(
+            "/api/auth/webauthn/login/verify",
+            json={"challenge_id": challenge_id, "credential": assertion},
+        )
+        assert signed_in.status_code == 200
+        assert signed_in.json()["username"] == "operator"
+        assert (await client.get("/api/health")).status_code == 200
+
+        stored = auth._get_credential(auth._b64url(credential_id))
+        assert stored["sign_count"] == 7
+
+        replay = await client.post(
+            "/api/auth/webauthn/login/verify",
+            json={"challenge_id": challenge_id, "credential": assertion},
+        )
+        assert replay.status_code == 422
+
+
+def test_webauthn_authentication_and_replay_protection(monkeypatch):
+    run(lambda: authentication_scenario(monkeypatch))
+

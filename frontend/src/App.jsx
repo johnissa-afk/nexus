@@ -9,6 +9,7 @@ import {
 import NotificationCenter from './Notifications'
 import DailyBriefing from './DailyBriefing'
 import CommandPalette from './CommandPalette'
+import AccountPanel from './AccountPanel'
 import Login from './Login'
 import { apiFetch, setUnauthorizedHandler } from './api'
 
@@ -70,11 +71,13 @@ export default function App() {
   const [restoreBusy, setRestoreBusy] = useState(null)
   const [probing, setProbing] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [accountOpen, setAccountOpen] = useState(false)
   const [auth, setAuth] = useState({
     loading: true,
     setup: false,
     authed: false,
-    username: null
+    username: null,
+    webauthn: false
   })
   const bootedRef = useRef(false)
   const endRef = useRef(null)
@@ -300,14 +303,16 @@ export default function App() {
         loading: false,
         setup: Boolean(data.setup_required),
         authed: Boolean(data.authenticated),
-        username: data.username ?? null
+        username: data.username ?? null,
+        webauthn: (data.webauthn_credentials ?? 0) > 0
       })
     } catch {
       setAuth({
         loading: false,
         setup: false,
         authed: false,
-        username: null
+        username: null,
+        webauthn: false
       })
     }
   }
@@ -318,7 +323,8 @@ export default function App() {
       loading: false,
       setup: false,
       authed: false,
-      username: null
+      username: null,
+      webauthn: false
     })
     setMessages([GREETING])
     setConversationId(null)
@@ -326,8 +332,10 @@ export default function App() {
     setBackups([])
     setStatus(null)
     setPaletteOpen(false)
+    setAccountOpen(false)
     setView('overview')
     localStorage.removeItem(STORAGE_KEY)
+    void checkAuth()
   }
 
   async function signOut() {
@@ -346,7 +354,8 @@ export default function App() {
       loading: false,
       setup: false,
       authed: true,
-      username: username ?? null
+      username: username ?? null,
+      webauthn: auth.webauthn
     })
   }
 
@@ -504,6 +513,7 @@ export default function App() {
     return (
       <Login
         setup={auth.setup}
+        helloAvailable={auth.webauthn}
         onSignedIn={signedIn}
         onNeedsSetup={() => setAuth(current => ({ ...current, setup: true }))}
       />
@@ -550,10 +560,15 @@ export default function App() {
           <div className="profile-icon">
             {(auth.username || 'N').slice(0, 1).toUpperCase()}
           </div>
-          <div className="sidebar-user">
+          <button
+            type="button"
+            className="sidebar-user account-btn"
+            onClick={() => setAccountOpen(true)}
+            title="Account and security"
+          >
             <b>{auth.username || 'LOCAL INSTANCE'}</b>
-            <small>Signed in</small>
-          </div>
+            <small>Account &amp; security</small>
+          </button>
           <button
             type="button"
             className="icon-btn logout-btn"
@@ -956,6 +971,20 @@ export default function App() {
         }}
         onProbe={probeProviders}
         onBackup={createBackup}
+      />
+
+      <AccountPanel
+        open={accountOpen}
+        onClose={() => setAccountOpen(false)}
+        username={auth.username}
+        onSignOut={() => {
+          setAccountOpen(false)
+          signOut()
+        }}
+        onCredentialsChange={hasCredentials => setAuth(current => ({
+          ...current,
+          webauthn: hasCredentials
+        }))}
       />
     </main>
   )

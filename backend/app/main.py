@@ -478,6 +478,8 @@ AUTH_EXEMPT = {
     "/api/auth/setup",
     "/api/auth/login",
     "/api/auth/logout",
+    "/api/auth/webauthn/login/options",
+    "/api/auth/webauthn/login/verify",
 }
 
 
@@ -556,6 +558,33 @@ class AuthPasswordBody(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
+class WebAuthnVerifyBody(BaseModel):
+    challenge_id: str = Field(min_length=8, max_length=128)
+    credential: dict
+    label: str | None = Field(default=None, max_length=40)
+
+
+def _webauthn_failure(error: Exception) -> HTTPException:
+    message = str(error) or "verification failed"
+    lowered = message.lower()
+    logger.warning("Windows Hello verification failed: %s", message)
+
+    if "origin" in lowered:
+        message = (
+            "Origin mismatch. Open NEXUS at http://localhost:5173 "
+            "(not 127.0.0.1) and try again."
+        )
+    elif "rp id" in lowered or "relying party" in lowered:
+        message = (
+            "Relying-party mismatch. Open NEXUS at http://localhost:5173 "
+            "and try again."
+        )
+    else:
+        message = "Windows Hello verification failed. Try again."
+
+    return HTTPException(status_code=400, detail=message)
+
+
 def _set_session_cookie(response: Response, token: str) -> None:
     response.set_cookie(
         auth.COOKIE_NAME,
@@ -577,6 +606,8 @@ def _auth_payload(token: str | None) -> dict:
         "authenticated": bool(user) or not auth.ENABLED,
         "username": user["username"] if user else ("local" if not auth.ENABLED else None),
         "session_hours": auth.SESSION_HOURS,
+        "webauthn_enabled": auth.ENABLED and auth.WEBAUTHN_ENABLED,
+        "webauthn_credentials": auth.credential_count(),
     }
 
 
@@ -683,6 +714,109 @@ async def auth_password(body: AuthPasswordBody, request: Request, response: Resp
     token = await asyncio.to_thread(auth.start_session, user["id"])
     _set_session_cookie(response, token)
     return {"ok": True}
+
+
+@app.get("/api/auth/webauthn/credentials")
+async def webauthn_credentials(request: Request):
+    user = getattr(request.state, "user", None)
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    return {
+        "enabled": auth.WEBAUTHN_ENABLED,
+        "rp_id": auth.RP_ID,
+        "credentials": await asyncio.to_thread(auth.list_credentials, user["id"]),
+    }
+
+
+@app.post("/api/auth/webauthn/register/options")
+async def webauthn_register_options(request: Request):
+    user = getattr(request.state, "user", None)
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    try:
+        return await asyncio.to_thread(auth.begin_registration, user)
+    except ValueError as error:
+        raise _bad_request(error) from error
+    except Exception as error:
+        raise _webauthn_failure(error) from error
+
+
+@app.post("/api/auth/webauthn/register/verify")
+async def webauthn_register_verify(
+    body: WebAuthnVerifyBody, request: Request
+):
+    user = getattr(request.state, "user", None)
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    try:
+        credentials = await asyncio.to_thread(
+            auth.finish_registration,
+            user,
+            body.challenge_id,
+            body.credential,
+            body.label,
+        )
+    except ValueError as error:
+        raise _bad_request(error) from error
+    except Exception as error:
+        raise _webauthn_failure(error) from error
+
+    return {"credentials": credentials}
+
+
+@app.delete("/api/auth/webauthn/credentials/{credential_row_id}")
+async def webauthn_credential_delete(credential_row_id: int, request: Request):
+    user = getattr(request.state, "user", None)
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    removed = await asyncio.to_thread(
+        auth.delete_credential, user["id"], credential_row_id
+    )
+
+    if not removed:
+        raise HTTPException(status_code=404, detail="Credential not found.")
+
+    return {"ok": True}
+
+
+@app.get("/api/auth/webauthn/login/options")
+async def webauthn_login_options():
+    try:
+        return await asyncio.to_thread(auth.begin_authentication)
+    except ValueError as error:
+        raise _bad_request(error) from error
+    except Exception as error:
+        raise _webauthn_failure(error) from error
+
+
+@app.post("/api/auth/webauthn/login/verify")
+async def webauthn_login_verify(body: WebAuthnVerifyBody, response: Response):
+    if not auth.ENABLED:
+        raise _bad_request(ValueError("Authentication is disabled."))
+
+    try:
+        user = await asyncio.to_thread(
+            auth.finish_authentication, body.challenge_id, body.credential
+        )
+    except ValueError as error:
+        raise _bad_request(error) from error
+    except Exception as error:
+        raise _webauthn_failure(error) from error
+
+    token = await asyncio.to_thread(auth.start_session, user["id"])
+    _set_session_cookie(response, token)
+    return {
+        "username": user["username"],
+        "session_hours": auth.SESSION_HOURS,
+    }
 
 
 class ChatRequest(BaseModel):

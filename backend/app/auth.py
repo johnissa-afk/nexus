@@ -7,8 +7,10 @@ passwords are salted PBKDF2-SHA256 hashes, and session tokens are stored only
 as SHA-256 digests. No auth data leaves the machine.
 """
 
+import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -16,6 +18,21 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+
+from webauthn import (
+    generate_authentication_options,
+    generate_registration_options,
+    verify_authentication_response,
+    verify_registration_response,
+)
+from webauthn.helpers import options_to_json
+from webauthn.helpers.structs import (
+    AuthenticatorAttachment,
+    AuthenticatorSelectionCriteria,
+    PublicKeyCredentialDescriptor,
+    ResidentKeyRequirement,
+    UserVerificationRequirement,
+)
 
 from .db import connection
 
@@ -28,6 +45,21 @@ COOKIE_SECURE = os.getenv("NEXUS_COOKIE_SECURE", "false").strip().lower() in {
 }
 SESSION_HOURS = max(1, int(os.getenv("NEXUS_SESSION_HOURS", "24")))
 SESSION_SECONDS = SESSION_HOURS * 3600
+
+WEBAUTHN_ENABLED = os.getenv("NEXUS_WEBAUTHN_ENABLED", "true").strip().lower() not in {
+    "0", "false", "no", "off"
+}
+RP_ID = os.getenv("NEXUS_WEBAUTHN_RP_ID", "localhost").strip() or "localhost"
+RP_NAME = os.getenv("NEXUS_WEBAUTHN_RP_NAME", "NEXUS").strip() or "NEXUS"
+ORIGINS = [
+    value.strip().rstrip("/")
+    for value in os.getenv(
+        "NEXUS_WEBAUTHN_ORIGINS",
+        "http://localhost:5173,http://localhost:8000",
+    ).split(",")
+    if value.strip()
+]
+CHALLENGE_TTL_SECONDS = 300.0
 
 PBKDF2_ITERATIONS = 260_000
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,32}$")
@@ -55,10 +87,28 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_user
     ON auth_sessions (user_id);
+
+CREATE TABLE IF NOT EXISTS auth_credentials (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+    credential_id TEXT NOT NULL UNIQUE,
+    public_key    BLOB NOT NULL,
+    sign_count    INTEGER NOT NULL DEFAULT 0,
+    transports    TEXT,
+    label         TEXT,
+    created_at    TEXT NOT NULL,
+    last_used_at  TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_credentials_user
+    ON auth_credentials (user_id);
 """
 
 _attempts: dict[str, tuple[int, float, float]] = {}
 _attempts_lock = threading.Lock()
+
+_challenges: dict[str, tuple[str, int | None, bytes, float]] = {}
+_challenges_lock = threading.Lock()
 
 
 def init_db() -> None:
@@ -167,6 +217,15 @@ def authenticate(username: str, password: str) -> dict | None:
         return None
 
     return {"id": row["id"], "username": row["username"]}
+
+
+def get_user(user_id: int) -> dict | None:
+    with connection() as conn:
+        row = conn.execute(
+            "SELECT id, username FROM auth_users WHERE id = ?", (user_id,)
+        ).fetchone()
+
+    return {"id": row["id"], "username": row["username"]} if row else None
 
 
 def start_session(user_id: int) -> str:
@@ -280,6 +339,281 @@ def clear_failures(key: str) -> None:
         _attempts.pop(key, None)
 
 
+# ------------------------------------------------------- Windows Hello / WebAuthn
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _unb64url(value: str) -> bytes:
+    padded = value + "=" * (-len(value) % 4)
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
+def _store_challenge(kind: str, user_id: int | None, challenge: bytes) -> str:
+    now = time.monotonic()
+    challenge_id = secrets.token_urlsafe(16)
+
+    with _challenges_lock:
+        for key, (_, _, _, expires) in list(_challenges.items()):
+            if expires <= now:
+                _challenges.pop(key, None)
+
+        _challenges[challenge_id] = (
+            kind,
+            user_id,
+            challenge,
+            now + CHALLENGE_TTL_SECONDS,
+        )
+
+    return challenge_id
+
+
+def _pop_challenge(challenge_id: str, kind: str) -> tuple[int | None, bytes] | None:
+    with _challenges_lock:
+        entry = _challenges.pop(challenge_id, None)
+
+    if entry is None:
+        return None
+
+    stored_kind, user_id, challenge, expires = entry
+
+    if stored_kind != kind or expires <= time.monotonic():
+        return None
+
+    return user_id, challenge
+
+
+def list_credentials(user_id: int) -> list[dict]:
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, credential_id, transports, label, created_at, last_used_at
+            FROM auth_credentials
+            WHERE user_id = ?
+            ORDER BY id
+            """,
+            (user_id,),
+        ).fetchall()
+
+    return [
+        {
+            "id": row["id"],
+            "label": row["label"] or "Windows Hello",
+            "transports": json.loads(row["transports"] or "[]"),
+            "created_at": row["created_at"],
+            "last_used_at": row["last_used_at"],
+        }
+        for row in rows
+    ]
+
+
+def credential_count() -> int:
+    with connection() as conn:
+        return conn.execute("SELECT COUNT(*) FROM auth_credentials").fetchone()[0]
+
+
+def _all_credentials() -> list[dict]:
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, user_id, credential_id, public_key, sign_count, transports
+            FROM auth_credentials
+            ORDER BY id
+            """
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+def _get_credential(credential_id: str) -> dict | None:
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT id, user_id, credential_id, public_key, sign_count, transports
+            FROM auth_credentials
+            WHERE credential_id = ?
+            """,
+            (credential_id,),
+        ).fetchone()
+
+    return dict(row) if row else None
+
+
+def _add_credential(
+    user_id: int,
+    credential_id: str,
+    public_key: bytes,
+    sign_count: int,
+    transports: list[str],
+    label: str | None,
+) -> None:
+    now = _now()
+
+    with connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO auth_credentials
+                (user_id, credential_id, public_key, sign_count, transports,
+                 label, created_at, last_used_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                credential_id,
+                public_key,
+                sign_count,
+                json.dumps(transports),
+                (label or "Windows Hello")[:40],
+                now,
+                now,
+            ),
+        )
+
+
+def delete_credential(user_id: int, credential_row_id: int) -> bool:
+    with connection() as conn:
+        cursor = conn.execute(
+            "DELETE FROM auth_credentials WHERE id = ? AND user_id = ?",
+            (credential_row_id, user_id),
+        )
+
+    return cursor.rowcount > 0
+
+
+def begin_registration(user: dict) -> dict:
+    if not WEBAUTHN_ENABLED:
+        raise ValueError("Windows Hello is disabled on this server.")
+
+    options = generate_registration_options(
+        rp_id=RP_ID,
+        rp_name=RP_NAME,
+        user_id=f"nexus:{user['id']}".encode("utf-8"),
+        user_name=user["username"],
+        user_display_name=user["username"],
+        authenticator_selection=AuthenticatorSelectionCriteria(
+            authenticator_attachment=AuthenticatorAttachment.PLATFORM,
+            resident_key=ResidentKeyRequirement.PREFERRED,
+            user_verification=UserVerificationRequirement.REQUIRED,
+        ),
+        exclude_credentials=[
+            PublicKeyCredentialDescriptor(id=_unb64url(item["credential_id"]))
+            for item in _all_credentials()
+        ],
+    )
+    challenge_id = _store_challenge("register", user["id"], options.challenge)
+
+    return {
+        "challenge_id": challenge_id,
+        "options": json.loads(options_to_json(options)),
+    }
+
+
+def finish_registration(
+    user: dict, challenge_id: str, credential: dict, label: str | None
+) -> list[dict]:
+    entry = _pop_challenge(challenge_id, "register")
+
+    if entry is None or entry[0] != user["id"]:
+        raise ValueError("That registration expired. Try again.")
+
+    verification = verify_registration_response(
+        credential=credential,
+        expected_challenge=entry[1],
+        expected_rp_id=RP_ID,
+        expected_origin=ORIGINS,
+        require_user_verification=True,
+    )
+
+    credential_id = _b64url(verification.credential_id)
+    transports = credential.get("response", {}).get("transports") or []
+
+    if not isinstance(transports, list):
+        transports = []
+
+    try:
+        _add_credential(
+            user["id"],
+            credential_id,
+            verification.credential_public_key,
+            verification.sign_count,
+            [str(item)[:20] for item in transports],
+            label,
+        )
+    except sqlite3.IntegrityError as error:
+        raise ValueError("That Windows Hello credential is already registered.") from error
+
+    return list_credentials(user["id"])
+
+
+def begin_authentication() -> dict:
+    if not WEBAUTHN_ENABLED:
+        raise ValueError("Windows Hello is disabled on this server.")
+
+    credentials = _all_credentials()
+
+    if not credentials:
+        raise ValueError("No Windows Hello credential is registered.")
+
+    options = generate_authentication_options(
+        rp_id=RP_ID,
+        allow_credentials=[
+            PublicKeyCredentialDescriptor(id=_unb64url(item["credential_id"]))
+            for item in credentials
+        ],
+        user_verification=UserVerificationRequirement.REQUIRED,
+    )
+    challenge_id = _store_challenge("login", None, options.challenge)
+
+    return {
+        "challenge_id": challenge_id,
+        "options": json.loads(options_to_json(options)),
+    }
+
+
+def finish_authentication(challenge_id: str, credential: dict) -> dict:
+    entry = _pop_challenge(challenge_id, "login")
+
+    if entry is None:
+        raise ValueError("That sign-in attempt expired. Try again.")
+
+    raw_id = credential.get("rawId") or credential.get("id")
+
+    if not raw_id:
+        raise ValueError("Malformed Windows Hello response.")
+
+    stored = _get_credential(_b64url(_unb64url(raw_id)))
+
+    if stored is None:
+        raise ValueError("That Windows Hello credential is not registered.")
+
+    verification = verify_authentication_response(
+        credential=credential,
+        expected_challenge=entry[1],
+        expected_rp_id=RP_ID,
+        expected_origin=ORIGINS,
+        credential_public_key=stored["public_key"],
+        credential_current_sign_count=stored["sign_count"],
+        require_user_verification=True,
+    )
+
+    now = _now()
+
+    with connection() as conn:
+        conn.execute(
+            "UPDATE auth_credentials SET sign_count = ?, last_used_at = ? WHERE id = ?",
+            (verification.new_sign_count, now, stored["id"]),
+        )
+
+    user = get_user(stored["user_id"])
+
+    if user is None:
+        raise ValueError("The account for this credential no longer exists.")
+
+    return user
+
+
 def reset_throttle() -> None:
     with _attempts_lock:
         _attempts.clear()
@@ -299,6 +633,7 @@ if __name__ == "__main__":
     with connection() as conn:
         users = conn.execute("SELECT COUNT(*) FROM auth_users").fetchone()[0]
         sessions = conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0]
+        conn.execute("DELETE FROM auth_credentials")
         conn.execute("DELETE FROM auth_sessions")
         conn.execute("DELETE FROM auth_users")
 
