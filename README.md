@@ -182,12 +182,21 @@ Then activate the environment again.
 cd backend
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pytest
+
+cd ..\frontend
+npm test
 ```
 Tests use a throwaway database under the system temp folder; they never touch
 `backend/data/nexus.db`. Coverage includes the trading risk engine and order
-status alerts, schedule parsing and automation allowlisting, backup/restore
-guards, the authentication gate (hashing, sessions, throttle, password
+status alerts, schedule parsing and automation recovery, backup/restore guards,
+the authentication gate (hashing, sessions, idle expiry, throttle, password
 rotation), and ARP/OUI parsing.
+
+The frontend suite runs on Vitest with React Testing Library and jsdom. It covers
+the authenticated gate (no dashboard content before sign-in), password and
+first-run setup forms, automatic sign-out after the idle window, session listing
+and revocation, the security activity log, and 401 handling in the API wrapper.
+Use `npm run test:watch` while editing components.
 
 ## Key endpoints
 
