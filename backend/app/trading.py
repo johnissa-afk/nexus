@@ -60,12 +60,20 @@ DEFAULT_LIMITS = {
     "allow_options": False,
 }
 # Code-level ceilings. The UI cannot raise limits above these.
+try:
+    _HARD_MAX_ORDER_NOTIONAL = float(
+        os.getenv("NEXUS_HARD_MAX_ORDER_NOTIONAL", str(DEFAULT_LIMITS["max_order_notional"]))
+    )
+except ValueError:
+    _HARD_MAX_ORDER_NOTIONAL = DEFAULT_LIMITS["max_order_notional"]
+
 HARD_CEILINGS = {
     "max_position_pct": 25.0,
     "risk_per_trade_pct": 2.0,
     "daily_loss_pct": 5.0,
     "max_open_positions": 20,
     "max_orders_per_day": 100,
+    "max_order_notional": max(1.0, _HARD_MAX_ORDER_NOTIONAL),
     "max_option_premium_pct": 10.0,
 }
 DEFAULT_AUTO = {
@@ -1511,15 +1519,34 @@ def auto_log(limit: int = 30) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+async def _check_simulator_exits(broker) -> None:
+    try:
+        await broker.check_exits()
+    except Exception as error:
+        symbol = getattr(error, "symbol", None)
+        where = f" on {symbol}" if symbol else ""
+        message = (
+            f"Simulator exit check failed{where}: "
+            f"{type(error).__name__}: {error}"
+        )
+        log_event("error", message)
+
+        if _auto["enabled"]:
+            disable_auto("simulator exit check failed")
+
+        _alert(
+            "Exit protection failed",
+            f"{message}. Open positions may not be protected by stop-loss or "
+            "take-profit until the next successful check.",
+        )
+
+
 async def auto_tick() -> None:
     """Runs about once a minute. At most one action per symbol per day; failures are recorded, not retried."""
     broker = current_broker()
 
     if isinstance(broker, SimBroker):
-        try:
-            await broker.check_exits()
-        except Exception:
-            pass
+        await _check_simulator_exits(broker)
 
     await check_daily_loss(broker)
 

@@ -100,3 +100,41 @@ def test_only_allowlisted_actions_are_accepted():
             authorized=True,
             enabled=True,
         )
+
+
+def _make_backup_job():
+    automations.init_db()
+    return automations.create_automation(
+        name="Backup check",
+        action="backup",
+        prompt="",
+        provider="ollama",
+        interval_minutes=60,
+        authorized=True,
+        enabled=True,
+    )
+
+
+def test_interrupted_run_is_closed_on_startup():
+    job = _make_backup_job()
+    run_id = automations.start_run(job["id"], "schedule")
+
+    assert automations.init_db() == 1
+
+    run = automations.get_run(run_id)
+    assert run["status"] == "error"
+    assert "Interrupted" in run["error"]
+    assert "Not retried" in run["error"]
+    assert automations.init_db() == 0
+
+
+def test_same_automation_cannot_run_twice_at_once():
+    job = _make_backup_job()
+    run_id = automations.start_run(job["id"], "manual")
+
+    with pytest.raises(ValueError):
+        automations.start_run(job["id"], "manual")
+
+    automations.finish_run(run_id, "success", "done", None)
+    second = automations.start_run(job["id"], "manual")
+    assert second != run_id

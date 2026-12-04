@@ -44,7 +44,10 @@ NEXUS is a local-first dashboard with six active modules:
   schedule, authorization). One-off jobs pause themselves after running. Jobs are
   drafts until authorized; every run is logged; only allowlisted actions exist
   (no shell commands). A run missed by more than 15 minutes is skipped and logged
-  instead of running late (a missed one-off is paused).
+  instead of running late (a missed one-off is paused). If the backend stops while
+  a run is executing, startup marks it as interrupted rather than rerunning it;
+  review the run history and start it again explicitly. A database-level claim
+  prevents the same job from running twice, even across worker processes.
 - Cybersecurity Center: read-only checks of this machine and your own network.
   Listening ports with owning process, LAN device inventory (new devices flagged until
   trusted), Windows posture (firewall, Defender, definitions age, pending updates via
@@ -119,8 +122,10 @@ account. Choose a username and a password of at least 8 characters. The password
 is salted and hashed with PBKDF2-SHA256 before it is written to SQLite; the
 plaintext is never stored or logged. Every API route, `/docs`, and `/openapi.json`
 then requires a valid session cookie, so the dashboard shows a sign-in form and no
-data until you authenticate. Sessions last 24 hours by default and can be ended
-with the sign-out button at the bottom of the sidebar.
+data until you authenticate. Sessions last 24 hours by default, end after 15
+minutes of inactivity, and can be ended with the sign-out button at the bottom of
+the sidebar. Only one local account can exist, and setup is atomic so two
+simultaneous first-run requests cannot create two accounts.
 
 To reset a forgotten account (this removes the login, not your dashboard data),
 stop the backend and run:
@@ -142,6 +147,20 @@ Windows Hello requires the browser origin to be `http://localhost:5173`.
 WebAuthn does not permit IP-address relying parties, so `127.0.0.1` shows an
 origin error by design. It also needs a Windows profile with Hello configured
 and a TPM-backed environment; some RDP sessions and VMs cannot enroll.
+
+### Sessions and activity
+
+**Account & security** also lists every active sign-in with its browser, IP,
+start time, last activity, and expiry. **Revoke** ends one session, and **Sign
+out other sessions** ends everything except the browser you are using. Revoking
+the current session returns you to the login screen.
+
+The same panel shows recent security activity: account creation, password and
+Windows Hello changes, sign-ins, failed sign-ins, sign-outs, and session
+revocations. Entries contain only timestamps, IP, and a short description — never
+message content or passwords. Idle sessions are deleted server-side when their
+next request arrives after the idle window, so closing the laptop does not leave
+an indefinitely usable cookie.
 
 ### Frontend
 Open a **second** PowerShell window:
@@ -177,8 +196,11 @@ All `/api` routes require a signed-in session unless noted.
 **Auth**
 - `GET /api/auth/status` — public: whether setup is needed and whether this browser is signed in
 - `POST /api/auth/setup` — public, first run only: create the single local account
-- `POST /api/auth/login`, `POST /api/auth/logout` — public session start/end
-- `POST /api/auth/password` — signed-in: change the password and rotate sessions
+- `POST /api/auth/login`, `POST /api/auth/logout` - public session start/end
+- `POST /api/auth/password` - signed-in: change the password and rotate sessions
+- `GET /api/auth/sessions`, `DELETE /api/auth/sessions/{id}` - list or revoke active sessions
+- `POST /api/auth/sessions/revoke-others` - end every session except the current one
+- `GET /api/auth/activity` - recent security events (metadata only)
 - `GET /api/auth/webauthn/login/options`, `POST /api/auth/webauthn/login/verify` — public Windows Hello sign-in
 - `POST /api/auth/webauthn/register/options|verify` — signed-in Windows Hello enrollment
 - `GET /api/auth/webauthn/credentials`, `DELETE /api/auth/webauthn/credentials/{id}` — manage enrolled credentials
@@ -263,6 +285,7 @@ Sign-in:
 - `NEXUS_AUTH_ENABLED=true` — require the local operator login; set to `false`
   only for a trusted machine you deliberately want open
 - `NEXUS_SESSION_HOURS=24` — how long a sign-in lasts
+- `NEXUS_IDLE_MINUTES=15` — auto sign-out after inactivity; `0` disables it
 - `NEXUS_COOKIE_SECURE=false` — set to `true` only behind HTTPS
 
 Windows Hello:
@@ -291,6 +314,8 @@ Security:
 
 Trading:
 - `SIM_STARTING_CASH=10000`
+- `NEXUS_HARD_MAX_ORDER_NOTIONAL=1000` — absolute code-level per-order cap; raise
+  only with a deliberate edit and restart, never from the UI
 - `ALPACA_PAPER_KEY_ID`, `ALPACA_PAPER_SECRET` — paper account
 - `ALPACA_LIVE_KEY_ID`, `ALPACA_LIVE_SECRET`, `TRADING_LIVE_ENABLED=false` — real money,
   separately gated; use trading-permission keys only, never withdrawal permissions

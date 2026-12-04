@@ -72,12 +72,14 @@ export default function App() {
   const [probing, setProbing] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [accountOpen, setAccountOpen] = useState(false)
+  const [authNotice, setAuthNotice] = useState(null)
   const [auth, setAuth] = useState({
     loading: true,
     setup: false,
     authed: false,
     username: null,
-    webauthn: false
+    webauthn: false,
+    idle: 15
   })
   const bootedRef = useRef(false)
   const endRef = useRef(null)
@@ -304,7 +306,8 @@ export default function App() {
         setup: Boolean(data.setup_required),
         authed: Boolean(data.authenticated),
         username: data.username ?? null,
-        webauthn: (data.webauthn_credentials ?? 0) > 0
+        webauthn: (data.webauthn_credentials ?? 0) > 0,
+        idle: Number(data.idle_minutes ?? 15)
       })
     } catch {
       setAuth({
@@ -312,19 +315,22 @@ export default function App() {
         setup: false,
         authed: false,
         username: null,
-        webauthn: false
+        webauthn: false,
+        idle: 15
       })
     }
   }
 
-  function clearSessionState() {
+  function clearSessionState(notice = null) {
     bootedRef.current = false
+    setAuthNotice(notice)
     setAuth({
       loading: false,
       setup: false,
       authed: false,
       username: null,
-      webauthn: false
+      webauthn: false,
+      idle: 15
     })
     setMessages([GREETING])
     setConversationId(null)
@@ -338,24 +344,26 @@ export default function App() {
     void checkAuth()
   }
 
-  async function signOut() {
+  async function signOut(notice = null) {
     try {
       await fetch('/api/auth/logout', { method: 'POST' })
     } catch {
       // The session is local; clearing the screen matters more than the call.
     }
 
-    clearSessionState()
+    clearSessionState(notice)
   }
 
   function signedIn(username) {
     bootedRef.current = false
+    setAuthNotice(null)
     setAuth({
       loading: false,
       setup: false,
       authed: true,
       username: username ?? null,
-      webauthn: auth.webauthn
+      webauthn: auth.webauthn,
+      idle: auth.idle
     })
   }
 
@@ -364,6 +372,41 @@ export default function App() {
   }, [])
 
   useEffect(() => setUnauthorizedHandler(clearSessionState), [])
+
+  useEffect(() => {
+    if (!auth.authed || !auth.idle) return undefined
+
+    const limit = auth.idle * 60 * 1000
+    const events = ['pointerdown', 'keydown', 'wheel', 'touchstart', 'scroll']
+    let timer = null
+    let lastReset = 0
+
+    function arm() {
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        signOut(`Signed out after ${auth.idle} minutes of inactivity.`)
+      }, limit)
+    }
+
+    function onActivity() {
+      const now = Date.now()
+
+      if (now - lastReset < 3000) return
+
+      lastReset = now
+      arm()
+    }
+
+    events.forEach(name =>
+      window.addEventListener(name, onActivity, { passive: true })
+    )
+    arm()
+
+    return () => {
+      clearTimeout(timer)
+      events.forEach(name => window.removeEventListener(name, onActivity))
+    }
+  }, [auth.authed, auth.idle])
 
   useEffect(() => {
     if (!auth.authed || bootedRef.current) return
@@ -514,6 +557,7 @@ export default function App() {
       <Login
         setup={auth.setup}
         helloAvailable={auth.webauthn}
+        notice={authNotice}
         onSignedIn={signedIn}
         onNeedsSetup={() => setAuth(current => ({ ...current, setup: true }))}
       />

@@ -361,6 +361,8 @@ async def _execute_job(job: dict, trigger: str) -> dict | None:
 async def _run_scheduled(job: dict) -> None:
     try:
         await _execute_job(job, "schedule")
+    except ValueError as error:
+        logger.info("Automation '%s' skipped: %s", job.get("name"), error)
     finally:
         _running_jobs.discard(job["id"])
 
@@ -407,11 +409,21 @@ async def _trading_worker() -> None:
 async def lifespan(_: FastAPI):
     await asyncio.to_thread(db.init_db)
     await asyncio.to_thread(auth.init_db)
-    await asyncio.to_thread(automations.init_db)
     await asyncio.to_thread(notifications.init_db)
+    interrupted = await asyncio.to_thread(automations.init_db)
     await asyncio.to_thread(security.init_db)
     await asyncio.to_thread(trading.init_db)
     await asyncio.to_thread(qa.init_db)
+
+    if interrupted:
+        await asyncio.to_thread(
+            notifications.notify,
+            "Automation run interrupted",
+            f"{interrupted} automation run(s) were stopped by the restart and "
+            "were not retried automatically. Review the run history.",
+            "automation",
+            "warning",
+        )
 
     # Refresh the public IEEE vendor registry in the background (monthly at most).
     oui_task = asyncio.create_task(asyncio.to_thread(oui.refresh_registry))
@@ -606,14 +618,37 @@ def _auth_payload(token: str | None) -> dict:
         "authenticated": bool(user) or not auth.ENABLED,
         "username": user["username"] if user else ("local" if not auth.ENABLED else None),
         "session_hours": auth.SESSION_HOURS,
+        "idle_minutes": auth.IDLE_MINUTES,
         "webauthn_enabled": auth.ENABLED and auth.WEBAUTHN_ENABLED,
         "webauthn_credentials": auth.credential_count(),
     }
 
 
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "local"
+
+
+def _request_meta(request: Request) -> tuple[str | None, str]:
+    return request.headers.get("user-agent"), _client_ip(request)
+
+
+def _start_session(request: Request, user_id: int) -> str:
+    agent, ip = _request_meta(request)
+    return auth.start_session(user_id, agent, ip)
+
+
+def _log_event(
+    request: Request,
+    kind: str,
+    detail: str | None = None,
+    user_id: int | None = None,
+) -> None:
+    agent, ip = _request_meta(request)
+    auth.record_event(kind, detail, user_id, ip, agent)
+
+
 def _client_key(request: Request, username: str) -> str:
-    client = request.client.host if request.client else "local"
-    return f"{client}:{username.strip().lower()}"
+    return f"{_client_ip(request)}:{username.strip().lower()}"
 
 
 @app.get("/api/auth/status")
@@ -638,8 +673,11 @@ async def auth_setup(body: AuthSetupBody, request: Request, response: Response):
     except ValueError as error:
         raise _bad_request(error) from error
 
-    token = await asyncio.to_thread(auth.start_session, user["id"])
+    token = await asyncio.to_thread(_start_session, request, user["id"])
     _set_session_cookie(response, token)
+    await asyncio.to_thread(
+        _log_event, request, "setup", "Account created", user["id"]
+    )
     return {
         "username": user["username"],
         "session_hours": auth.SESSION_HOURS,
@@ -672,11 +710,20 @@ async def auth_login(body: AuthLoginBody, request: Request, response: Response):
 
     if user is None:
         auth.record_failure(key)
+        await asyncio.to_thread(
+            _log_event,
+            request,
+            "login_failed",
+            f"Failed password sign-in for {body.username.strip()[:32]}",
+        )
         raise HTTPException(status_code=401, detail="Invalid username or password.")
 
     auth.clear_failures(key)
-    token = await asyncio.to_thread(auth.start_session, user["id"])
+    token = await asyncio.to_thread(_start_session, request, user["id"])
     _set_session_cookie(response, token)
+    await asyncio.to_thread(
+        _log_event, request, "login", "Password sign-in", user["id"]
+    )
     return {
         "username": user["username"],
         "session_hours": auth.SESSION_HOURS,
@@ -685,9 +732,15 @@ async def auth_login(body: AuthLoginBody, request: Request, response: Response):
 
 @app.post("/api/auth/logout")
 async def auth_logout(request: Request, response: Response):
-    await asyncio.to_thread(
-        auth.end_session, request.cookies.get(auth.COOKIE_NAME)
-    )
+    token = request.cookies.get(auth.COOKIE_NAME)
+    user = await asyncio.to_thread(auth.session_user, token)
+    await asyncio.to_thread(auth.end_session, token)
+
+    if user is not None:
+        await asyncio.to_thread(
+            _log_event, request, "logout", "Signed out", user["id"]
+        )
+
     response.delete_cookie(auth.COOKIE_NAME, path="/")
     return {"ok": True}
 
@@ -711,9 +764,94 @@ async def auth_password(body: AuthPasswordBody, request: Request, response: Resp
     except ValueError as error:
         raise _bad_request(error) from error
 
-    token = await asyncio.to_thread(auth.start_session, user["id"])
+    token = await asyncio.to_thread(_start_session, request, user["id"])
     _set_session_cookie(response, token)
+    await asyncio.to_thread(
+        _log_event,
+        request,
+        "password_changed",
+        "Password changed; other sessions signed out",
+        user["id"],
+    )
     return {"ok": True}
+
+
+@app.get("/api/auth/sessions")
+async def auth_sessions(request: Request):
+    user = getattr(request.state, "user", None)
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    token = request.cookies.get(auth.COOKIE_NAME)
+    sessions = await asyncio.to_thread(auth.list_sessions, user["id"], token)
+    return {"sessions": sessions, "idle_minutes": auth.IDLE_MINUTES}
+
+
+@app.delete("/api/auth/sessions/{session_id}")
+async def auth_session_revoke(
+    session_id: int, request: Request, response: Response
+):
+    user = getattr(request.state, "user", None)
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    token = request.cookies.get(auth.COOKIE_NAME)
+    result = await asyncio.to_thread(
+        auth.revoke_session, user["id"], session_id, token
+    )
+
+    if result is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    if result["current"]:
+        response.delete_cookie(auth.COOKIE_NAME, path="/")
+
+    await asyncio.to_thread(
+        _log_event,
+        request,
+        "session_revoked",
+        "Current session signed out" if result["current"] else "Another session signed out",
+        user["id"],
+    )
+    return {"ok": True, "current": result["current"]}
+
+
+@app.post("/api/auth/sessions/revoke-others")
+async def auth_sessions_revoke_others(request: Request):
+    user = getattr(request.state, "user", None)
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    token = request.cookies.get(auth.COOKIE_NAME)
+    revoked = await asyncio.to_thread(
+        auth.revoke_other_sessions, user["id"], token
+    )
+
+    if revoked:
+        await asyncio.to_thread(
+            _log_event,
+            request,
+            "sessions_revoked",
+            f"{revoked} other session(s) signed out",
+            user["id"],
+        )
+
+    return {"revoked": revoked}
+
+
+@app.get("/api/auth/activity")
+async def auth_activity(request: Request, limit: int = 40):
+    user = getattr(request.state, "user", None)
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    return {
+        "events": await asyncio.to_thread(auth.list_events, user["id"], limit)
+    }
 
 
 @app.get("/api/auth/webauthn/credentials")
@@ -767,6 +905,13 @@ async def webauthn_register_verify(
     except Exception as error:
         raise _webauthn_failure(error) from error
 
+    await asyncio.to_thread(
+        _log_event,
+        request,
+        "hello_enrolled",
+        f"Windows Hello enrolled ({body.label or 'Windows Hello'})",
+        user["id"],
+    )
     return {"credentials": credentials}
 
 
@@ -784,6 +929,13 @@ async def webauthn_credential_delete(credential_row_id: int, request: Request):
     if not removed:
         raise HTTPException(status_code=404, detail="Credential not found.")
 
+    await asyncio.to_thread(
+        _log_event,
+        request,
+        "hello_removed",
+        "Windows Hello credential removed",
+        user["id"],
+    )
     return {"ok": True}
 
 
@@ -1736,6 +1888,8 @@ async def run_automation(automation_id: str):
 
     try:
         run = await _execute_job(job, "manual")
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
     finally:
         _running_jobs.discard(automation_id)
 

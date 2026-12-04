@@ -113,6 +113,147 @@ def test_expired_session_is_rejected():
     assert auth.session_user(token) is None
 
 
+def _age_session(token, minutes):
+    seen = (
+        datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    ).isoformat(timespec="seconds")
+
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE auth_sessions SET last_seen_at = ? WHERE token_hash = ?",
+            (seen, auth._token_hash(token)),
+        )
+
+
+def test_active_session_survives_idle_window(monkeypatch):
+    db.init_db()
+    auth.init_db()
+    monkeypatch.setattr(auth, "IDLE_MINUTES", 15)
+
+    user = auth.create_user("operator", "correct-horse-9")
+    token = auth.start_session(user["id"])
+    _age_session(token, 5)
+
+    assert auth.session_user(token)["username"] == "operator"
+
+
+def test_inactive_session_is_expired(monkeypatch):
+    db.init_db()
+    auth.init_db()
+    monkeypatch.setattr(auth, "IDLE_MINUTES", 15)
+
+    user = auth.create_user("operator", "correct-horse-9")
+    token = auth.start_session(user["id"])
+    _age_session(token, 16)
+
+    assert auth.session_user(token) is None
+
+    with db.connection() as conn:
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM auth_sessions WHERE token_hash = ?",
+            (auth._token_hash(token),),
+        ).fetchone()[0]
+
+    assert remaining == 0
+
+
+def test_idle_timeout_can_be_disabled(monkeypatch):
+    db.init_db()
+    auth.init_db()
+    monkeypatch.setattr(auth, "IDLE_MINUTES", 0)
+
+    user = auth.create_user("operator", "correct-horse-9")
+    token = auth.start_session(user["id"])
+    _age_session(token, 60 * 24)
+
+    assert auth.session_user(token)["username"] == "operator"
+
+
+def test_account_creation_is_atomic():
+    db.init_db()
+    auth.init_db()
+
+    auth.create_user("operator", "correct-horse-9")
+
+    try:
+        auth.create_user("second", "another-password-1")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a second account must not be created")
+
+    with db.connection() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM auth_users").fetchone()[0]
+
+    assert count == 1
+
+
+async def sessions_scenario():
+    db.init_db()
+    auth.init_db()
+    auth.reset_throttle()
+
+    async with make_client() as client:
+        await client.post(
+            "/api/auth/setup",
+            json={"username": "operator", "password": "correct-horse-9"},
+        )
+        await client.post(
+            "/api/auth/login",
+            json={"username": "operator", "password": "correct-horse-9"},
+        )
+
+        listed = await client.get("/api/auth/sessions")
+        assert listed.status_code == 200
+        sessions = listed.json()["sessions"]
+        assert len(sessions) == 2
+        assert sum(1 for item in sessions if item["current"]) == 1
+        assert listed.json()["idle_minutes"] == auth.IDLE_MINUTES
+        assert all(item["label"] for item in sessions)
+
+        other = next(item for item in sessions if not item["current"])
+        removed = await client.delete(f"/api/auth/sessions/{other['id']}")
+        assert removed.status_code == 200
+        assert removed.json()["current"] is False
+
+        current = next(item for item in sessions if item["current"])
+        kept = await client.delete(f"/api/auth/sessions/{current['id']}")
+        assert kept.status_code == 200
+        assert kept.json()["current"] is True
+        assert (await client.get("/api/health")).status_code == 401
+
+        await client.post(
+            "/api/auth/login",
+            json={"username": "operator", "password": "correct-horse-9"},
+        )
+        await client.post(
+            "/api/auth/login",
+            json={"username": "operator", "password": "correct-horse-9"},
+        )
+
+        revoked = await client.post("/api/auth/sessions/revoke-others")
+        assert revoked.status_code == 200
+        assert revoked.json()["revoked"] >= 1
+
+        remaining = (await client.get("/api/auth/sessions")).json()["sessions"]
+        assert len(remaining) == 1
+        assert remaining[0]["current"] is True
+
+        activity = (await client.get("/api/auth/activity?limit=20")).json()
+        kinds = [event["kind"] for event in activity["events"]]
+        assert "setup" in kinds
+        assert "login" in kinds
+        assert "session_revoked" in kinds
+        assert "sessions_revoked" in kinds
+
+        missing = await client.delete("/api/auth/sessions/999999")
+        assert missing.status_code == 404
+
+
+def test_sessions_list_revoke_and_activity():
+    run(sessions_scenario)
+
+
 def test_login_throttle_locks_after_repeated_failures():
     db.init_db()
     auth.init_db()

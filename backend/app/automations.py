@@ -8,6 +8,7 @@ Safety model:
 """
 
 import re
+import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -120,7 +121,35 @@ def _migrate_action_check(conn) -> None:
         conn.execute("PRAGMA foreign_keys=ON")
 
 
-def init_db() -> None:
+def recover_interrupted_runs() -> int:
+    """Close runs left 'running' by a crash or restart.
+
+    They are not retried automatically: scheduled actions can send messages,
+    start scans, or back up files, so a retry must be an explicit user choice.
+    """
+    now = _iso(_now())
+
+    with connection() as conn:
+        running = conn.execute(
+            "SELECT COUNT(*) FROM automation_runs WHERE status = 'running'"
+        ).fetchone()[0]
+
+        if running:
+            conn.execute(
+                """
+                UPDATE automation_runs
+                   SET status = 'error',
+                       error = 'Interrupted by a backend restart. Not retried automatically; run it again if needed.',
+                       finished_at = ?
+                 WHERE status = 'running'
+                """,
+                (now,),
+            )
+
+    return running
+
+
+def init_db() -> int:
     with connection() as conn:
         conn.executescript(SCHEMA)
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(automations)")}
@@ -137,16 +166,18 @@ def init_db() -> None:
 
         _migrate_action_check(conn)
 
+    recovered = recover_interrupted_runs()
+
+    with connection() as conn:
         conn.execute(
             """
-            UPDATE automation_runs
-               SET status = 'error',
-                   error = 'Interrupted by a backend restart.',
-                   finished_at = ?
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_automation_runs_active
+                ON automation_runs (automation_id)
              WHERE status = 'running'
-            """,
-            (_iso(_now()),),
+            """
         )
+
+    return recovered
 
 
 def _now() -> datetime:
@@ -567,14 +598,19 @@ def start_run(automation_id: str, trigger: str) -> int:
             (_iso(now), next_run_at, _iso(now), enabled, automation_id),
         )
 
-        cursor = conn.execute(
-            """
-            INSERT INTO automation_runs (
-                automation_id, trigger, status, started_at
-            ) VALUES (?, ?, 'running', ?)
-            """,
-            (automation_id, trigger, _iso(now)),
-        )
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO automation_runs (
+                    automation_id, trigger, status, started_at
+                ) VALUES (?, ?, 'running', ?)
+                """,
+                (automation_id, trigger, _iso(now)),
+            )
+        except sqlite3.IntegrityError as error:
+            raise ValueError(
+                "That automation is already running; wait for it to finish."
+            ) from error
 
         run_id = cursor.lastrowid
 

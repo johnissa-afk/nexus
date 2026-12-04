@@ -45,6 +45,8 @@ COOKIE_SECURE = os.getenv("NEXUS_COOKIE_SECURE", "false").strip().lower() in {
 }
 SESSION_HOURS = max(1, int(os.getenv("NEXUS_SESSION_HOURS", "24")))
 SESSION_SECONDS = SESSION_HOURS * 3600
+IDLE_MINUTES = max(0, int(os.getenv("NEXUS_IDLE_MINUTES", "15")))
+SESSION_TOUCH_SECONDS = 60
 
 WEBAUTHN_ENABLED = os.getenv("NEXUS_WEBAUTHN_ENABLED", "true").strip().lower() not in {
     "0", "false", "no", "off"
@@ -82,11 +84,27 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     token_hash TEXT PRIMARY KEY,
     user_id    INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
     created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    last_seen_at TEXT,
+    user_agent TEXT,
+    ip         TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_user
     ON auth_sessions (user_id);
+
+CREATE TABLE IF NOT EXISTS auth_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER,
+    kind       TEXT NOT NULL,
+    detail     TEXT,
+    ip         TEXT,
+    user_agent TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_events_created
+    ON auth_events (created_at);
 
 CREATE TABLE IF NOT EXISTS auth_credentials (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,6 +132,15 @@ _challenges_lock = threading.Lock()
 def init_db() -> None:
     with connection() as conn:
         conn.executescript(SCHEMA)
+
+        session_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(auth_sessions)")
+        }
+
+        for column in ("last_seen_at TEXT", "user_agent TEXT", "ip TEXT"):
+            if column.split(" ")[0] not in session_columns:
+                conn.execute(f"ALTER TABLE auth_sessions ADD COLUMN {column}")
+
         conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (_now(),))
 
 
@@ -179,21 +206,23 @@ def _validate(username: str, password: str) -> tuple[str, str]:
 
 def create_user(username: str, password: str) -> dict:
     username, password = _validate(username, password)
-
-    if has_user():
-        raise ValueError("An account already exists.")
-
     now = _now()
+    password_hash = _hash_password(password)
 
     try:
         with connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO auth_users (username, password_hash, created_at)
-                VALUES (?, ?, ?)
+                SELECT ?, ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM auth_users)
                 """,
-                (username, _hash_password(password), now),
+                (username, password_hash, now),
             )
+
+            if cursor.rowcount == 0:
+                raise ValueError("An account already exists.")
+
             user_id = cursor.lastrowid
     except sqlite3.IntegrityError as error:
         raise ValueError("An account already exists.") from error
@@ -228,38 +257,68 @@ def get_user(user_id: int) -> dict | None:
     return {"id": row["id"], "username": row["username"]} if row else None
 
 
-def start_session(user_id: int) -> str:
+def start_session(
+    user_id: int,
+    user_agent: str | None = None,
+    ip: str | None = None,
+) -> str:
     token = secrets.token_urlsafe(32)
     now = _now()
 
     with connection() as conn:
         conn.execute(
             """
-            INSERT INTO auth_sessions (token_hash, user_id, created_at, expires_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO auth_sessions
+                (token_hash, user_id, created_at, expires_at, last_seen_at,
+                 user_agent, ip)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (_token_hash(token), user_id, now, _expiry()),
+            (
+                _token_hash(token),
+                user_id,
+                now,
+                _expiry(),
+                now,
+                (user_agent or "")[:300] or None,
+                (ip or "")[:64] or None,
+            ),
         )
         conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now,))
 
     return token
 
 
+def _seconds_since(timestamp: str | None) -> float | None:
+    if not timestamp:
+        return None
+
+    try:
+        then = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return None
+
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+
+    return (datetime.now(timezone.utc) - then).total_seconds()
+
+
 def session_user(token: str | None) -> dict | None:
     if not token:
         return None
 
+    token_hash = _token_hash(token)
     now = _now()
 
     with connection() as conn:
         row = conn.execute(
             """
-            SELECT u.id, u.username, s.expires_at
+            SELECT u.id, u.username, s.expires_at, s.last_seen_at
             FROM auth_sessions AS s
             JOIN auth_users AS u ON u.id = s.user_id
             WHERE s.token_hash = ?
             """,
-            (_token_hash(token),),
+            (token_hash,),
         ).fetchone()
 
         if row is None:
@@ -268,9 +327,25 @@ def session_user(token: str | None) -> dict | None:
         if row["expires_at"] <= now:
             conn.execute(
                 "DELETE FROM auth_sessions WHERE token_hash = ?",
-                (_token_hash(token),),
+                (token_hash,),
             )
             return None
+
+        seen = _seconds_since(row["last_seen_at"])
+
+        if IDLE_MINUTES > 0 and seen is not None:
+            if seen >= IDLE_MINUTES * 60:
+                conn.execute(
+                    "DELETE FROM auth_sessions WHERE token_hash = ?",
+                    (token_hash,),
+                )
+                return None
+
+        if seen is None or seen >= SESSION_TOUCH_SECONDS:
+            conn.execute(
+                "UPDATE auth_sessions SET last_seen_at = ? WHERE token_hash = ?",
+                (now, token_hash),
+            )
 
     return {"id": row["id"], "username": row["username"]}
 
@@ -283,6 +358,170 @@ def end_session(token: str | None) -> None:
         conn.execute(
             "DELETE FROM auth_sessions WHERE token_hash = ?", (_token_hash(token),)
         )
+
+
+def _describe_agent(user_agent: str | None) -> str:
+    agent = (user_agent or "").lower()
+
+    if not agent:
+        return "Unknown device"
+
+    if "edg/" in agent or "edga/" in agent:
+        browser = "Edge"
+    elif "firefox/" in agent:
+        browser = "Firefox"
+    elif "chrome/" in agent or "crios/" in agent:
+        browser = "Chrome"
+    elif "safari/" in agent:
+        browser = "Safari"
+    else:
+        browser = "Browser"
+
+    if "windows" in agent:
+        system = "Windows"
+    elif "android" in agent:
+        system = "Android"
+    elif "iphone" in agent or "ipad" in agent or "ios" in agent:
+        system = "iOS"
+    elif "mac os x" in agent or "macintosh" in agent:
+        system = "macOS"
+    elif "linux" in agent:
+        system = "Linux"
+    else:
+        system = "this device"
+
+    return f"{browser} on {system}"
+
+
+def list_sessions(user_id: int, current_token: str | None) -> list[dict]:
+    now = _now()
+    current_hash = _token_hash(current_token) if current_token else None
+
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT rowid AS session_id, token_hash, created_at, expires_at,
+                   last_seen_at, user_agent, ip
+            FROM auth_sessions
+            WHERE user_id = ? AND expires_at > ?
+            ORDER BY COALESCE(last_seen_at, created_at) DESC
+            """,
+            (user_id, now),
+        ).fetchall()
+
+    return [
+        {
+            "id": row["session_id"],
+            "current": current_hash is not None
+            and hmac.compare_digest(row["token_hash"], current_hash),
+            "label": _describe_agent(row["user_agent"]),
+            "created_at": row["created_at"],
+            "last_seen_at": row["last_seen_at"] or row["created_at"],
+            "expires_at": row["expires_at"],
+            "ip": row["ip"] or "local",
+        }
+        for row in rows
+    ]
+
+
+def revoke_session(
+    user_id: int, session_id: int, current_token: str | None
+) -> dict | None:
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT token_hash FROM auth_sessions
+            WHERE rowid = ? AND user_id = ?
+            """,
+            (session_id, user_id),
+        ).fetchone()
+
+        if row is None:
+            return None
+
+        conn.execute(
+            "DELETE FROM auth_sessions WHERE rowid = ? AND user_id = ?",
+            (session_id, user_id),
+        )
+
+    current_hash = _token_hash(current_token) if current_token else None
+    is_current = current_hash is not None and hmac.compare_digest(
+        row["token_hash"], current_hash
+    )
+
+    return {"current": is_current}
+
+
+def revoke_other_sessions(user_id: int, current_token: str | None) -> int:
+    current_hash = _token_hash(current_token) if current_token else ""
+
+    with connection() as conn:
+        cursor = conn.execute(
+            """
+            DELETE FROM auth_sessions
+            WHERE user_id = ? AND token_hash != ?
+            """,
+            (user_id, current_hash),
+        )
+
+    return max(0, cursor.rowcount)
+
+
+def record_event(
+    kind: str,
+    detail: str | None = None,
+    user_id: int | None = None,
+    ip: str | None = None,
+    user_agent: str | None = None,
+) -> None:
+    with connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO auth_events
+                (user_id, kind, detail, ip, user_agent, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                kind[:40],
+                (detail or "")[:180] or None,
+                (ip or "")[:64] or None,
+                (user_agent or "")[:300] or None,
+                _now(),
+            ),
+        )
+        conn.execute(
+            """
+            DELETE FROM auth_events
+            WHERE id <= (SELECT MAX(id) - 500 FROM auth_events)
+            """
+        )
+
+
+def list_events(user_id: int, limit: int = 40) -> list[dict]:
+    limit = max(1, min(limit, 100))
+
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT kind, detail, ip, created_at
+            FROM auth_events
+            WHERE user_id = ? OR user_id IS NULL
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
+
+    return [
+        {
+            "kind": row["kind"],
+            "detail": row["detail"],
+            "ip": row["ip"] or "local",
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
 
 
 def update_password(user_id: int, password: str) -> None:
@@ -635,6 +874,7 @@ if __name__ == "__main__":
         sessions = conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0]
         conn.execute("DELETE FROM auth_credentials")
         conn.execute("DELETE FROM auth_sessions")
+        conn.execute("DELETE FROM auth_events")
         conn.execute("DELETE FROM auth_users")
 
     print(

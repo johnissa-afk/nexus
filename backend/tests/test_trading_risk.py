@@ -150,6 +150,42 @@ def test_kill_switch_blocks_new_risk(monkeypatch):
     assert any("Kill switch" in reason for reason in verdict["reasons"])
 
 
+def test_order_notional_has_a_code_level_ceiling():
+    ceiling = trading.HARD_CEILINGS["max_order_notional"]
+
+    with pytest.raises(ValueError):
+        trading.set_limits({"max_order_notional": ceiling + 1})
+
+    limits = trading.set_limits({"max_order_notional": ceiling})
+    assert limits["max_order_notional"] == ceiling
+
+
+class BrokenSimulator:
+    async def check_exits(self):
+        error = RuntimeError("broker timed out")
+        error.symbol = "AAPL"
+        raise error
+
+
+def test_simulator_exit_failure_is_reported(monkeypatch):
+    alerts = []
+    events = []
+    monkeypatch.setattr(
+        trading, "_alert", lambda title, message: alerts.append((title, message))
+    )
+    monkeypatch.setattr(
+        trading, "log_event", lambda level, message: events.append((level, message))
+    )
+
+    asyncio.run(trading._check_simulator_exits(BrokenSimulator()))
+
+    assert events
+    assert events[0][0] == "error"
+    assert "AAPL" in events[0][1]
+    assert alerts and alerts[0][0] == "Exit protection failed"
+    assert "stop-loss" in alerts[0][1]
+
+
 def test_closing_without_position_is_blocked():
     verdict = asyncio.run(
         trading.evaluate(stock_order(intent="close", side="sell"), FakeBroker())

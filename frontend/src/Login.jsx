@@ -17,7 +17,7 @@ function errorText(data, status) {
     : 'Sign-in failed. Check your details and try again.'
 }
 
-export default function Login({ setup, onSignedIn, onNeedsSetup, helloAvailable }) {
+export default function Login({ setup, onSignedIn, onNeedsSetup, helloAvailable, notice }) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
@@ -114,6 +114,8 @@ export default function Login({ setup, onSignedIn, onNeedsSetup, helloAvailable 
               : 'Dashboard data, automations, scans, and trading stay hidden until you sign in.'}
           </p>
         </div>
+
+        {notice && <div className="login-notice" role="status">{notice}</div>}
 
         {!setup && canHello && (
           <div className="login-hello-block">

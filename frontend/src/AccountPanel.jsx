@@ -1,11 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  Fingerprint, KeyRound, Loader2, LogOut, RefreshCw, ShieldCheck,
-  Trash2, X
+  Fingerprint, History, KeyRound, Loader2, LogOut, MonitorSmartphone,
+  RefreshCw, ShieldCheck, Trash2, X
 } from 'lucide-react'
 
 import { apiFetch } from './api'
 import { registerWindowsHello, supportsWindowsHello } from './webauthn'
+
+const EVENT_LABELS = {
+  setup: 'ACCOUNT CREATED',
+  login: 'PASSWORD SIGN-IN',
+  hello_login: 'WINDOWS HELLO SIGN-IN',
+  login_failed: 'FAILED SIGN-IN',
+  logout: 'SIGNED OUT',
+  password_changed: 'PASSWORD CHANGED',
+  hello_enrolled: 'WINDOWS HELLO ADDED',
+  hello_removed: 'WINDOWS HELLO REMOVED',
+  session_revoked: 'SESSION REVOKED',
+  sessions_revoked: 'SESSIONS REVOKED'
+}
 
 function formatWhen(value) {
   if (!value) return 'not used yet'
@@ -22,7 +35,10 @@ export default function AccountPanel({
   onCredentialsChange
 }) {
   const [credentials, setCredentials] = useState([])
+  const [sessions, setSessions] = useState([])
+  const [activity, setActivity] = useState([])
   const [loading, setLoading] = useState(false)
+  const [sessionBusy, setSessionBusy] = useState(null)
   const [error, setError] = useState(null)
   const [notice, setNotice] = useState(null)
   const [helloBusy, setHelloBusy] = useState(false)
@@ -45,15 +61,36 @@ export default function AccountPanel({
     setError(null)
 
     try {
-      const response = await apiFetch('/api/auth/webauthn/credentials')
-      const data = await response.json().catch(() => ({}))
+      const [credentialResponse, sessionResponse, activityResponse] =
+        await Promise.all([
+          apiFetch('/api/auth/webauthn/credentials'),
+          apiFetch('/api/auth/sessions'),
+          apiFetch('/api/auth/activity?limit=30')
+        ])
+      const credentialData = await credentialResponse.json().catch(() => ({}))
+      const sessionData = await sessionResponse.json().catch(() => ({}))
+      const activityData = await activityResponse.json().catch(() => ({}))
 
-      if (!response.ok) {
-        throw new Error(data.detail || 'Could not load security settings.')
+      if (!credentialResponse.ok) {
+        throw new Error(
+          credentialData.detail || 'Could not load security settings.'
+        )
       }
 
-      setCredentials(data.credentials ?? [])
-      credentialsChangeRef.current?.((data.credentials ?? []).length > 0)
+      if (!sessionResponse.ok) {
+        throw new Error(sessionData.detail || 'Could not load sessions.')
+      }
+
+      if (!activityResponse.ok) {
+        throw new Error(activityData.detail || 'Could not load activity.')
+      }
+
+      setCredentials(credentialData.credentials ?? [])
+      setSessions(sessionData.sessions ?? [])
+      setActivity(activityData.events ?? [])
+      credentialsChangeRef.current?.(
+        (credentialData.credentials ?? []).length > 0
+      )
     } catch (err) {
       setError(err.message)
     } finally {
@@ -126,6 +163,75 @@ export default function AccountPanel({
     }
   }
 
+  async function revokeSession(session) {
+    if (
+      !window.confirm(
+        session.current
+          ? 'Sign out of this session now?'
+          : `Sign out "${session.label}"?`
+      )
+    ) {
+      return
+    }
+
+    setSessionBusy(session.id)
+    setError(null)
+    setNotice(null)
+
+    try {
+      const response = await apiFetch(`/api/auth/sessions/${session.id}`, {
+        method: 'DELETE'
+      })
+      const data = await response.json().catch(() => ({}))
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Could not revoke that session.')
+      }
+
+      if (data.current) {
+        onSignOut()
+        return
+      }
+
+      await refresh()
+      setNotice('That session was signed out.')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSessionBusy(null)
+    }
+  }
+
+  async function revokeOthers() {
+    if (!window.confirm('Sign out every session except this one?')) return
+
+    setSessionBusy('others')
+    setError(null)
+    setNotice(null)
+
+    try {
+      const response = await apiFetch('/api/auth/sessions/revoke-others', {
+        method: 'POST'
+      })
+      const data = await response.json().catch(() => ({}))
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Could not revoke the other sessions.')
+      }
+
+      await refresh()
+      setNotice(
+        data.revoked
+          ? `${data.revoked} other session(s) signed out.`
+          : 'No other sessions were active.'
+      )
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSessionBusy(null)
+    }
+  }
+
   async function changePassword(event) {
     event.preventDefault()
 
@@ -193,6 +299,9 @@ export default function AccountPanel({
           </button>
         </header>
 
+        {notice && <div className="account-success account-flash" role="status">{notice}</div>}
+        {error && <div className="login-error account-flash" role="alert">{error}</div>}
+
         <section className="account-section">
           <h3><Fingerprint size={15} /> Windows Hello</h3>
           <p>
@@ -245,9 +354,86 @@ export default function AccountPanel({
               ? <><Loader2 size={13} className="spin" /> WAITING FOR WINDOWS...</>
               : <><Fingerprint size={13} /> {credentials.length ? 'ADD ANOTHER WINDOWS HELLO' : 'ENABLE WINDOWS HELLO'}</>}
           </button>
+        </section>
 
-          {notice && <div className="account-success" role="status">{notice}</div>}
-          {error && <div className="login-error" role="alert">{error}</div>}
+        <section className="account-section">
+          <h3><MonitorSmartphone size={15} /> Active sessions</h3>
+          <p>
+            Every browser signed in to NEXUS is listed here. Sign out anything you
+            do not recognize; the current session is marked.
+          </p>
+
+          {loading ? (
+            <div className="account-loading"><Loader2 size={13} className="spin" /> Checking sessions...</div>
+          ) : sessions.length === 0 ? (
+            <div className="account-empty">No active sessions found.</div>
+          ) : (
+            <ul className="session-list">
+              {sessions.map(session => (
+                <li key={session.id}>
+                  <div className="session-info">
+                    <b>
+                      {session.label}
+                      {session.current && <span className="session-tag">THIS DEVICE</span>}
+                    </b>
+                    <small>
+                      Seen {formatWhen(session.last_seen_at)} · Started {formatWhen(session.created_at)}
+                    </small>
+                    <small>{session.ip} · expires {formatWhen(session.expires_at)}</small>
+                  </div>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => revokeSession(session)}
+                    disabled={sessionBusy === session.id}
+                  >
+                    {sessionBusy === session.id
+                      ? <Loader2 size={11} className="spin" />
+                      : <LogOut size={11} />} {session.current ? 'SIGN OUT' : 'REVOKE'}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <button
+            type="button"
+            className="account-action"
+            onClick={revokeOthers}
+            disabled={sessionBusy === 'others' || sessions.length < 2}
+          >
+            {sessionBusy === 'others'
+              ? <><Loader2 size={13} className="spin" /> SIGNING OUT...</>
+              : 'SIGN OUT OTHER SESSIONS'}
+          </button>
+        </section>
+
+        <section className="account-section">
+          <h3><History size={15} /> Recent security activity</h3>
+          <p>
+            Sign-ins, credential changes, and session revocations are recorded
+            locally. Message content and passwords are never included.
+          </p>
+
+          {loading ? (
+            <div className="account-loading"><Loader2 size={13} className="spin" /> Loading activity...</div>
+          ) : activity.length === 0 ? (
+            <div className="account-empty">No security activity recorded yet.</div>
+          ) : (
+            <ul className="activity-list">
+              {activity.map((event, index) => (
+                <li key={`${event.created_at}-${index}`}>
+                  <span className="activity-kind">
+                    {EVENT_LABELS[event.kind] || event.kind.toUpperCase()}
+                  </span>
+                  <div>
+                    {event.detail && <b>{event.detail}</b>}
+                    <small>{formatWhen(event.created_at)} · {event.ip}</small>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
 
         <section className="account-section">
