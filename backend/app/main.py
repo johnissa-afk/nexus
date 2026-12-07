@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import logging
 import os
 import sqlite3
@@ -87,6 +88,7 @@ SYSTEM_PROMPT = os.getenv(
 
 _running_jobs: set[str] = set()
 _job_tasks: set[asyncio.Task] = set()
+_restore_lock = asyncio.Lock()
 
 
 def _format_monitor_report(snapshot: dict) -> str:
@@ -270,7 +272,12 @@ async def _run_action(job: dict) -> str:
         return reply
 
     if job["action"] == "security_scan":
-        result = await security.run_quick_scan()
+        if security.scan_lock.locked():
+            raise ValueError("A security scan is already running; skipped.")
+
+        async with security.scan_lock:
+            result = await security.run_quick_scan()
+
         return f"Security scan complete: {result['summary']}"
 
     if job["action"] == "qa_scan":
@@ -426,7 +433,10 @@ async def lifespan(_: FastAPI):
         )
 
     # Refresh the public IEEE vendor registry in the background (monthly at most).
-    oui_task = asyncio.create_task(asyncio.to_thread(oui.refresh_registry))
+    if oui.ENABLED:
+        oui_task = asyncio.create_task(asyncio.to_thread(oui.refresh_registry))
+    else:
+        oui_task = None
 
     # Probe AI providers in the background so the first status request is fast.
     providers.prewarm()
@@ -439,7 +449,10 @@ async def lifespan(_: FastAPI):
     finally:
         worker.cancel()
         trading_worker.cancel()
-        oui_task.cancel()
+
+        if oui_task is not None:
+            oui_task.cancel()
+
         providers.cancel()
         trading.disable_auto("server stopping")
 
@@ -628,6 +641,23 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "local"
 
 
+def _is_loopback_request(request: Request) -> bool:
+    client = request.client.host if request.client else None
+
+    if not client:
+        return False
+
+    try:
+        address = ipaddress.ip_address(client.split("%", 1)[0])
+    except ValueError:
+        return client.lower() in {"localhost", "testclient"}
+
+    if getattr(address, "ipv4_mapped", None):
+        address = address.ipv4_mapped
+
+    return address.is_loopback
+
+
 def _request_meta(request: Request) -> tuple[str | None, str]:
     return request.headers.get("user-agent"), _client_ip(request)
 
@@ -662,6 +692,12 @@ async def auth_status(request: Request):
 async def auth_setup(body: AuthSetupBody, request: Request, response: Response):
     if not auth.ENABLED:
         raise _bad_request(ValueError("Authentication is disabled."))
+
+    if not _is_loopback_request(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Create the first account from this PC using localhost.",
+        )
 
     if await asyncio.to_thread(auth.has_user):
         raise HTTPException(status_code=409, detail="An account already exists.")
@@ -1229,27 +1265,69 @@ async def restore_backup(request: BackupRestore):
     if request.confirm.strip().upper() != "RESTORE":
         raise HTTPException(400, 'Type "RESTORE" to confirm.')
 
-    try:
-        result = await asyncio.to_thread(db.restore_database, request.filename)
-    except FileNotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    except (OSError, sqlite3.Error) as exc:
-        raise HTTPException(500, f"Could not restore the backup: {exc}") from exc
+    if _restore_lock.locked():
+        raise HTTPException(409, "A restore is already running.")
 
-    # Re-apply migrations, then reset in-memory module state to the restored data.
-    for module in (db, auth, automations, notifications, security, trading, qa):
-        await asyncio.to_thread(module.init_db)
+    async with _restore_lock:
+        if trading.auto_state()["enabled"]:
+            raise HTTPException(
+                409, "Turn off auto-trading before restoring a backup."
+            )
 
-    await asyncio.to_thread(
-        notifications.notify,
-        "Database restored",
-        f"Restored {result['restored']}. Safety copy: {result['pre_restore']['name']}.",
-        "system",
-    )
+        if _running_jobs:
+            raise HTTPException(
+                409, "Wait for running automations to finish before restoring."
+            )
 
-    return result
+        if await asyncio.to_thread(automations.has_running_runs):
+            raise HTTPException(
+                409,
+                "An automation run is still marked running; wait for it to "
+                "finish before restoring.",
+            )
+
+        if security.scan_lock.locked():
+            raise HTTPException(
+                409, "Wait for the current security scan to finish before restoring."
+            )
+
+        if qa.scan_running():
+            raise HTTPException(
+                409, "Wait for the current QA scan to finish before restoring."
+            )
+
+        try:
+            result = await asyncio.to_thread(db.restore_database, request.filename)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(500, f"Could not restore the backup: {exc}") from exc
+
+        # Re-apply migrations, then reset in-memory module state to the restored data.
+        for module in (db, auth, automations, notifications, security, trading, qa):
+            await asyncio.to_thread(module.init_db)
+
+        # A restore must never silently disarm the kill switch. A snapshot taken
+        # before it was engaged would otherwise bring the old state back.
+        await asyncio.to_thread(
+            trading.engage_kill,
+            "Database restored. Verify open positions and risk limits before releasing.",
+        )
+        result["kill_engaged"] = True
+
+        await asyncio.to_thread(
+            notifications.notify,
+            "Database restored",
+            f"Restored {result['restored']}. Safety copy: "
+            f"{result['pre_restore']['name']}. Auto-trading is off and the "
+            "kill switch is engaged.",
+            "system",
+            "warning",
+        )
+
+        return result
 
 
 # ----------------------------------------------------------- notifications

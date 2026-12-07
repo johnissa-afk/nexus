@@ -26,6 +26,22 @@ CACHE_PATH = Path(
 MAX_AGE = timedelta(days=30)
 DOWNLOAD_TIMEOUT = 25
 PRIVATE_VENDOR = "Private address (randomised)"
+ENABLED = os.getenv("NEXUS_OUI_ENABLED", "true").strip().lower() not in {
+    "0", "false", "no", "off"
+}
+
+
+def _positive_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+# A registry page that is unmistakably not the IEEE CSV is discarded before it
+# replaces the cache. 20 MB is generous for the ~4 MB file.
+MAX_BYTES = _positive_int("NEXUS_OUI_MAX_BYTES", 20 * 1024 * 1024)
+MIN_ROWS = _positive_int("NEXUS_OUI_MIN_ROWS", 1000)
 
 _lock = threading.Lock()
 _registry: dict[str, str] | None = None
@@ -108,9 +124,44 @@ def registry_state() -> dict:
         return {"path": str(CACHE_PATH), "age_days": None}
 
 
+def _has_header(path: Path) -> bool:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            header = handle.readline()
+    except OSError:
+        return False
+
+    return "Assignment" in header and "Organization Name" in header
+
+
+def _valid_registry(path: Path) -> bool:
+    """Reject HTML error pages and truncated files before replacing the cache."""
+    try:
+        with path.open(newline="", encoding="utf-8", errors="replace") as handle:
+            reader = csv.DictReader(handle)
+            rows = 0
+
+            for row in reader:
+                prefix = (row.get("Assignment") or "").strip()
+                vendor = (row.get("Organization Name") or "").strip()
+
+                if prefix and vendor:
+                    rows += 1
+
+                    if rows >= MIN_ROWS:
+                        return True
+    except OSError:
+        return False
+
+    return False
+
+
 def refresh_registry(force: bool = False) -> bool:
-    """Download the registry if missing or older than MAX_AGE. Best effort."""
+    """Download and validate the registry if missing or older than MAX_AGE."""
     global _registry, _refreshing
+
+    if not ENABLED:
+        return False
 
     with _lock:
         if _refreshing:
@@ -123,7 +174,12 @@ def refresh_registry(force: bool = False) -> bool:
         except OSError:
             age = None
 
-        if not force and age is not None and age < MAX_AGE:
+        if (
+            not force
+            and age is not None
+            and age < MAX_AGE
+            and _has_header(CACHE_PATH)
+        ):
             return False
 
         _refreshing = True
@@ -138,6 +194,7 @@ def refresh_registry(force: bool = False) -> bool:
 
         with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response:
             CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            total = 0
 
             with temporary.open("wb") as handle:
                 while True:
@@ -146,7 +203,15 @@ def refresh_registry(force: bool = False) -> bool:
                     if not chunk:
                         break
 
+                    total += len(chunk)
+
+                    if total > MAX_BYTES:
+                        raise ValueError("Registry download exceeded the size limit.")
+
                     handle.write(chunk)
+
+        if not _valid_registry(temporary):
+            raise ValueError("Downloaded file is not a valid IEEE OUI registry.")
 
         temporary.replace(CACHE_PATH)
         downloaded = True

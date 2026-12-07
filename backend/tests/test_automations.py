@@ -1,10 +1,11 @@
 """Schedule parsing and automation validation."""
 
+import asyncio
 from datetime import datetime, timezone
 
 import pytest
 
-from app import automations
+from app import automations, db, main, security
 
 
 def test_time_schedule_normalizes_days():
@@ -119,7 +120,9 @@ def test_interrupted_run_is_closed_on_startup():
     job = _make_backup_job()
     run_id = automations.start_run(job["id"], "schedule")
 
+    assert automations.has_running_runs() is True
     assert automations.init_db() == 1
+    assert automations.has_running_runs() is False
 
     run = automations.get_run(run_id)
     assert run["status"] == "error"
@@ -138,3 +141,80 @@ def test_same_automation_cannot_run_twice_at_once():
     automations.finish_run(run_id, "success", "done", None)
     second = automations.start_run(job["id"], "manual")
     assert second != run_id
+
+
+def test_intermediate_action_check_is_migrated():
+    """A DB from a build with security_scan but not backup must still migrate."""
+    automations.init_db()
+
+    with db.connection() as conn:
+        sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'automations'"
+        ).fetchone()["sql"]
+        old = sql.replace(
+            "('chat', 'monitor_report', 'security_scan', 'qa_scan', "
+            "'backup', 'trading_digest')",
+            "('chat', 'monitor_report', 'security_scan', 'qa_scan')",
+        )
+        assert old != sql
+        conn.execute("DROP TABLE automations")
+        conn.execute(old)
+
+    automations.init_db()
+
+    job = automations.create_automation(
+        name="Backup job",
+        action="backup",
+        prompt="",
+        provider="ollama",
+        interval_minutes=60,
+        authorized=True,
+        enabled=True,
+    )
+    assert job["action"] == "backup"
+
+
+def test_qa_automation_target_must_be_http():
+    automations.init_db()
+
+    with pytest.raises(ValueError):
+        automations.create_automation(
+            name="FTP scan",
+            action="qa_scan",
+            prompt="",
+            provider="ollama",
+            interval_minutes=60,
+            authorized=True,
+            enabled=True,
+            target="ftp://x.test",
+        )
+
+    job = automations.create_automation(
+        name="Web scan",
+        action="qa_scan",
+        prompt="",
+        provider="ollama",
+        interval_minutes=60,
+        authorized=True,
+        enabled=True,
+        target="https://example.com",
+    )
+    assert job["target"] == "https://example.com"
+
+
+def test_scheduled_security_scan_skips_when_lock_is_held(monkeypatch):
+    calls = []
+
+    async def fake_scan():
+        calls.append(True)
+        return {"summary": "ok"}
+
+    monkeypatch.setattr(security, "run_quick_scan", fake_scan)
+
+    async def scenario():
+        async with security.scan_lock:
+            with pytest.raises(ValueError):
+                await main._run_action({"action": "security_scan"})
+
+    asyncio.run(scenario())
+    assert calls == []

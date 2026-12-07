@@ -931,11 +931,15 @@ async def _run(scan_id: str, url: str, max_pages: int, check_external: bool) -> 
         )
 
 
+def scan_running() -> bool:
+    return any(not task.done() for task in _tasks.values())
+
+
 async def start_scan(raw_url: str, authorized: bool, max_pages: int = 15, check_external: bool = True) -> dict:
     if not authorized:
         raise ScanError("Confirm that you own this site or are authorized to test it.")
 
-    if any(not task.done() for task in _tasks.values()):
+    if scan_running():
         raise ScanError("A scan is already running.")
 
     url = normalize_url(raw_url)

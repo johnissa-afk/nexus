@@ -11,6 +11,7 @@ import re
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 from .db import connection
 
@@ -85,7 +86,7 @@ def _migrate_action_check(conn) -> None:
     ).fetchone()
     sql = (row["sql"] if row else "") or ""
 
-    if "security_scan" in sql and "target" in sql:
+    if all(f"'{action}'" in sql for action in ALLOWED_ACTIONS) and "target" in sql:
         return
 
     conn.commit()
@@ -119,6 +120,13 @@ def _migrate_action_check(conn) -> None:
         raise
     finally:
         conn.execute("PRAGMA foreign_keys=ON")
+
+
+def has_running_runs() -> bool:
+    with connection() as conn:
+        return conn.execute(
+            "SELECT 1 FROM automation_runs WHERE status = 'running' LIMIT 1"
+        ).fetchone() is not None
 
 
 def recover_interrupted_runs() -> int:
@@ -295,8 +303,16 @@ def _validate_action_fields(action: str, prompt: str, target: str) -> None:
     if action == "chat" and not (prompt or "").strip():
         raise ValueError("A chat automation needs a prompt.")
 
-    if action == "qa_scan" and not (target or "").strip():
-        raise ValueError("A QA scan automation needs a target URL.")
+    if action == "qa_scan":
+        target = (target or "").strip()
+
+        if not target:
+            raise ValueError("A QA scan automation needs a target URL.")
+
+        parts = urlsplit(target if "://" in target else f"https://{target}")
+
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("Enter a valid http:// or https:// address.")
 
 
 def create_automation(

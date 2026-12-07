@@ -63,7 +63,7 @@ ORIGINS = [
 ]
 CHALLENGE_TTL_SECONDS = 300.0
 
-PBKDF2_ITERATIONS = 260_000
+PBKDF2_ITERATIONS = 600_000
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,32}$")
 MIN_PASSWORD = 8
 MAX_PASSWORD = 128
@@ -166,6 +166,26 @@ def _hash_password(password: str) -> str:
     return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
 
 
+# A single fixed hash for the unknown-user path, so a missing username costs
+# exactly the same PBKDF2 work as a real user with a wrong password.
+_DUMMY_HASH = _hash_password("nexus-timing-equalizer")
+
+
+def _needs_rehash(stored: str) -> bool:
+    try:
+        return int(stored.split("$")[1]) < PBKDF2_ITERATIONS
+    except (IndexError, ValueError):
+        return False
+
+
+def _set_password_hash(user_id: int, password: str) -> None:
+    with connection() as conn:
+        conn.execute(
+            "UPDATE auth_users SET password_hash = ? WHERE id = ?",
+            (_hash_password(password), user_id),
+        )
+
+
 def _check_password(password: str, stored: str) -> bool:
     try:
         scheme, iterations, salt_hex, digest_hex = stored.split("$")
@@ -238,12 +258,15 @@ def authenticate(username: str, password: str) -> dict | None:
         ).fetchone()
 
     if row is None:
-        # Still burn a hash so a missing user is not obviously faster.
-        _check_password(password, _hash_password("timing-equalizer"))
+        # One PBKDF2 run, exactly like a known user with a wrong password.
+        _check_password(password, _DUMMY_HASH)
         return None
 
     if not _check_password(password, row["password_hash"]):
         return None
+
+    if _needs_rehash(row["password_hash"]):
+        _set_password_hash(row["id"], password)
 
     return {"id": row["id"], "username": row["username"]}
 

@@ -1,6 +1,7 @@
 """Authentication gate: hashing, sessions, setup/login, and API protection."""
 
 import asyncio
+import hashlib
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -521,3 +522,76 @@ async def authentication_scenario(monkeypatch):
 def test_webauthn_authentication_and_replay_protection(monkeypatch):
     run(lambda: authentication_scenario(monkeypatch))
 
+
+
+def test_setup_rejects_remote_clients():
+    db.init_db()
+    auth.init_db()
+
+    transport = httpx.ASGITransport(
+        app=main.app, client=("203.0.113.5", 5000)
+    )
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as client:
+            response = await client.post(
+                "/api/auth/setup",
+                json={
+                    "username": "remote",
+                    "password": "correct-horse-9",
+                },
+            )
+            assert response.status_code == 403
+            status = await client.get("/api/auth/status")
+            assert status.json()["setup_required"] is True
+
+    run(scenario)
+
+    assert auth.has_user() is False
+
+
+def test_new_hashes_use_the_current_iteration_count():
+    assert auth.PBKDF2_ITERATIONS >= 600_000
+    stored = auth._hash_password("correct-horse-9")
+    assert stored.split("$")[1] == str(auth.PBKDF2_ITERATIONS)
+
+
+def test_login_rehashes_an_old_password_hash():
+    db.init_db()
+    auth.init_db()
+
+    user = auth.create_user("operator", "correct-horse-9")
+    salt = b"0123456789abcdef"
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", b"correct-horse-9", salt, 1_000
+    )
+    legacy = f"pbkdf2_sha256$1000${salt.hex()}${digest.hex()}"
+
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE auth_users SET password_hash = ? WHERE id = ?",
+            (legacy, user["id"]),
+        )
+
+    assert auth.authenticate("operator", "correct-horse-9") is not None
+
+    with db.connection() as conn:
+        stored = conn.execute(
+            "SELECT password_hash FROM auth_users WHERE id = ?", (user["id"],)
+        ).fetchone()["password_hash"]
+
+    assert int(stored.split("$")[1]) == auth.PBKDF2_ITERATIONS
+
+
+def test_unknown_username_does_not_generate_a_hash(monkeypatch):
+    db.init_db()
+    auth.init_db()
+
+    def fail(*args, **kwargs):
+        raise AssertionError("unknown users must reuse the dummy hash")
+
+    monkeypatch.setattr(auth, "_hash_password", fail)
+
+    assert auth.authenticate("nobody", "wrong-password-1") is None

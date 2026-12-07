@@ -1,10 +1,11 @@
 """Backup inspection and the restore guard rails."""
 
+import asyncio
 from pathlib import Path
 
 import pytest
 
-from app import db
+from app import automations, db, main, security, trading
 
 
 def test_restore_rejects_files_outside_the_backup_pattern():
@@ -54,3 +55,62 @@ def test_inspect_database_on_a_non_nexus_file():
     inspection = db.inspect_database(path)
     assert inspection["integrity"] == "ok"
     assert "conversations" in inspection["tables"]
+
+
+def _restore_request(name):
+    return main.BackupRestore(filename=name, confirm="RESTORE")
+
+
+def test_restore_engages_the_kill_switch():
+    db.init_db()
+    automations.init_db()
+    trading.init_db()
+    trading.release_kill()
+
+    # The snapshot predates the kill switch being engaged.
+    snapshot = db.backup_database(db.BACKUP_DIR / "nexus-kill-0001.db")
+    trading.engage_kill("engaged after the snapshot")
+
+    main._restore_lock = asyncio.Lock()
+    result = asyncio.run(
+        main.restore_backup(_restore_request(snapshot["name"]))
+    )
+
+    assert result["kill_engaged"] is True
+    assert trading.get_kill()["engaged"] is True
+    assert "Verify open positions" in trading.get_kill()["reason"]
+
+
+def test_restore_refuses_while_auto_trading_is_enabled(monkeypatch):
+    db.init_db()
+    automations.init_db()
+    trading.init_db()
+    snapshot = db.backup_database(db.BACKUP_DIR / "nexus-auto-0001.db")
+    monkeypatch.setattr(
+        trading, "auto_state", lambda: {"enabled": True, "config": {}}
+    )
+
+    main._restore_lock = asyncio.Lock()
+
+    with pytest.raises(main.HTTPException) as error:
+        asyncio.run(main.restore_backup(_restore_request(snapshot["name"])))
+
+    assert error.value.status_code == 409
+
+
+def test_restore_refuses_while_a_scan_is_running():
+    db.init_db()
+    automations.init_db()
+    trading.init_db()
+    snapshot = db.backup_database(db.BACKUP_DIR / "nexus-scan-0001.db")
+
+    async def scenario():
+        main._restore_lock = asyncio.Lock()
+
+        async with security.scan_lock:
+            with pytest.raises(main.HTTPException) as error:
+                await main.restore_backup(_restore_request(snapshot["name"]))
+
+        return error.value.status_code
+
+    assert asyncio.run(scenario()) == 409

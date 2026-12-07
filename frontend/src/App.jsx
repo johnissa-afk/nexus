@@ -284,6 +284,8 @@ export default function App() {
       window.alert(
         `Restored ${data.restored}.\n` +
           `Safety copy: ${data.pre_restore.name}\n\n` +
+          'Auto-trading is off and the kill switch is engaged. ' +
+          'Review open positions and risk limits before releasing it.\n\n' +
           'NEXUS will reload with the restored data.'
       )
       window.location.reload()

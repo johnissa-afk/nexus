@@ -76,7 +76,9 @@ NEXUS is a local-first dashboard with six active modules:
 - Local data backup: download a consistent SQLite snapshot, keep timestamped
   copies under `backend/data/backups` (last 10 by default), and restore a copy
   with a typed confirmation. A safety snapshot is written before every restore.
-  Use the Backup panel on the Overview page.
+  A restore is refused while auto-trading, an automation, or a security/QA scan
+  is running, and it always re-engages the kill switch so an older snapshot
+  cannot silently disarm it. Use the Backup panel on the Overview page.
 - Desktop notifications: Windows toasts when a scheduled automation finishes or
   fails, when a security scan finds new devices/ports, when a QA scan completes,
   and for trading events (orders, exits, kill switch, auto-trader changes).
@@ -124,8 +126,10 @@ plaintext is never stored or logged. Every API route, `/docs`, and `/openapi.jso
 then requires a valid session cookie, so the dashboard shows a sign-in form and no
 data until you authenticate. Sessions last 24 hours by default, end after 15
 minutes of inactivity, and can be ended with the sign-out button at the bottom of
-the sidebar. Only one local account can exist, and setup is atomic so two
-simultaneous first-run requests cannot create two accounts.
+the sidebar. Only one local account can exist, setup is atomic so two
+simultaneous first-run requests cannot create two accounts, and setup only
+accepts requests from this PC. Keep the backend bound to `127.0.0.1` until the
+account exists; do not expose it on the LAN with `--host 0.0.0.0` beforehand.
 
 To reset a forgotten account (this removes the login, not your dashboard data),
 stop the backend and run:
@@ -320,6 +324,9 @@ Backups:
 Security:
 - `NEXUS_OUI_PATH` — where the IEEE vendor registry is cached
   (default `backend/data/oui.csv`); refreshed at most monthly, scans work offline
+- `NEXUS_OUI_ENABLED=true` — set to `false` to never download the registry
+- `NEXUS_OUI_MAX_BYTES=20971520` — reject downloads larger than this
+- `NEXUS_OUI_MIN_ROWS=1000` — reject files without at least this many real entries
 
 Trading:
 - `SIM_STARTING_CASH=10000`
