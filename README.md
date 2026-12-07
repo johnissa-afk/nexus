@@ -8,7 +8,7 @@ NEXUS is a local-first dashboard with six active modules:
 5. Trading Intelligence (simulator and Alpaca paper by default; live is opt-in)
 6. System Monitor
 
-## Current milestone (v0.10.0)
+## Current milestone (v0.10.1)
 - React dashboard with all six modules active. Sensitive modules stay behind
   explicit authorization, typed confirmations, or both.
 - FastAPI backend with chat, conversation, telemetry, automation, security, QA,
@@ -202,6 +202,18 @@ first-run setup forms, automatic sign-out after the idle window, session listing
 and revocation, the security activity log, and 401 handling in the API wrapper.
 Use `npm run test:watch` while editing components.
 
+### Packaging a release
+
+Build a clean zip from the repository root:
+```powershell
+.\scripts\package-release.ps1
+```
+The script rebuilds `frontend/dist` from scratch, excludes `.venv`, `node_modules`,
+`__pycache__`, `.env`, databases, and backups, and includes an empty
+`backend/data` directory for first-run state. The output is
+`release/NEXUS-v<version>.zip` (git-ignored). Pass `-OutputDirectory` to write it
+somewhere else.
+
 ## Key endpoints
 
 All `/api` routes require a signed-in session unless noted.
@@ -220,10 +232,9 @@ All `/api` routes require a signed-in session unless noted.
 
 **Core**
 - `GET /api/health` — service status and version
-- `GET /api/ai/status` — cached provider health (ready, missing key, quota, auth, network)
+- `GET /api/ai/status` — which providers are configured/reachable, with cached health details (ready, missing key, quota, auth, network)
 - `POST /api/ai/probe` — force a live check of every AI engine
 - `GET /api/briefing` — combined security, automation, trading, and QA snapshot
-- `GET /api/ai/status` — which providers are configured/reachable
 - `POST /api/ai/chat` — send a message; creates a conversation if `conversation_id` is omitted
 - `GET /api/conversations`, `GET /api/conversations/{id}`, `DELETE /api/conversations/{id}`
 - `GET /api/monitor`, `GET /api/monitor/history`
@@ -354,6 +365,7 @@ NEXUS/
       backtest.py        backtest engine
       trading.py         simulator, Alpaca brokers, risk engine, auto-trader
     data/nexus.db        (created on first run; git-ignored)
+    data/.gitkeep        (keeps the runtime data directory in packages)
     requirements.txt
     .env.example
   frontend/
@@ -369,6 +381,8 @@ NEXUS/
       QAScanner.jsx
       Trading.jsx
       styles.css
+  scripts/
+    package-release.ps1  clean release zip builder
   .gitignore
 ```
 

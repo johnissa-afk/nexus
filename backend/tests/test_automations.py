@@ -75,6 +75,54 @@ def test_compute_next_run_interval():
     assert next_run == datetime(2026, 12, 2, 13, 30, tzinfo=timezone.utc)
 
 
+def test_compute_next_run_weekly_exact_time_same_day():
+    local = datetime.now().astimezone().tzinfo
+    after = datetime(2026, 12, 9, 12, 0, tzinfo=local)  # Wednesday noon
+    item = {
+        "schedule_type": "time",
+        "time_of_day": "17:00",
+        "days_of_week": "0,1,2,3,4",  # weekdays
+    }
+
+    next_run = datetime.fromisoformat(automations.compute_next_run(item, after))
+
+    assert next_run.astimezone(local) == datetime(
+        2026, 12, 9, 17, 0, tzinfo=local
+    )
+
+
+def test_compute_next_run_weekly_exact_time_rolls_to_monday():
+    local = datetime.now().astimezone().tzinfo
+    after = datetime(2026, 12, 11, 18, 0, tzinfo=local)  # Friday after close
+    item = {
+        "schedule_type": "time",
+        "time_of_day": "17:00",
+        "days_of_week": "0,1,2,3,4",
+    }
+
+    next_run = datetime.fromisoformat(automations.compute_next_run(item, after))
+
+    assert next_run.astimezone(local) == datetime(
+        2026, 12, 14, 17, 0, tzinfo=local
+    )
+
+
+def test_compute_next_run_weekly_at_exact_minute_moves_to_next_day():
+    local = datetime.now().astimezone().tzinfo
+    after = datetime(2026, 12, 9, 17, 0, tzinfo=local)  # Wednesday 17:00 exactly
+    item = {
+        "schedule_type": "time",
+        "time_of_day": "17:00",
+        "days_of_week": "0,1,2,3,4",
+    }
+
+    next_run = datetime.fromisoformat(automations.compute_next_run(item, after))
+
+    assert next_run.astimezone(local) == datetime(
+        2026, 12, 10, 17, 0, tzinfo=local
+    )
+
+
 def test_action_specific_fields_are_required():
     with pytest.raises(ValueError):
         automations._validate_action_fields("chat", "   ", "")

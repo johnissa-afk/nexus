@@ -5,7 +5,9 @@ __pycache__/
 node_modules/
 dist/
 .DS_Store
-backend/data/
+backend/data/*
+!backend/data/.gitkeep
+release/
 *.db
 *.db-wal
 *.db-shm
