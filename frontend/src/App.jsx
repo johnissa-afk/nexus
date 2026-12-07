@@ -618,7 +618,7 @@ export default function App() {
           <button
             type="button"
             className="icon-btn logout-btn"
-            onClick={signOut}
+            onClick={() => signOut()}
             title="Sign out"
             aria-label="Sign out"
           >

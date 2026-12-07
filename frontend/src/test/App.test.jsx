@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import App from '../App'
@@ -111,6 +111,57 @@ describe('App authentication gate', () => {
     expect(
       screen.getByRole('heading', { name: 'Sign in to continue' })
     ).toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledWith('/api/auth/logout', {
+      method: 'POST'
+    })
+  })
+
+  it('signs out from the sidebar without passing the click event as a notice', async () => {
+    const state = { authed: true }
+
+    const fetchMock = vi.fn(async input => {
+      const url = typeof input === 'string' ? input : input.url
+
+      if (url === '/api/auth/status') {
+        return response(
+          authStatus({
+            authenticated: state.authed,
+            username: state.authed ? 'operator' : null
+          })
+        )
+      }
+
+      if (url === '/api/auth/logout') {
+        state.authed = false
+        return response({ ok: true })
+      }
+
+      if (url === '/api/health') return response({ version: '0.10.1' })
+      if (url === '/api/ai/status') return response({ providers: {} })
+      if (url === '/api/conversations') return response({ conversations: [] })
+      if (url === '/api/backup') return response({ backups: [] })
+      if (url === '/api/briefing') return response({})
+      if (url.startsWith('/api/notifications')) {
+        return response({ items: [], settings: { enabled: false } })
+      }
+
+      return response({})
+    })
+
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<App />)
+
+    await screen.findAllByText('JARVIS AI')
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Sign out' }))
+    })
+
+    expect(
+      await screen.findByRole('heading', { name: 'Sign in to continue' })
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith('/api/auth/logout', {
       method: 'POST'
     })

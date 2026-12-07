@@ -177,6 +177,11 @@ def normalize_url(raw: str) -> str:
 
 def _blocked_ip(address: str) -> bool:
     ip = ipaddress.ip_address(address)
+
+    # Python 3.14 flags ::1 as both loopback and reserved; loopback is allowed.
+    if ip.is_loopback:
+        return False
+
     return ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved
 
 
