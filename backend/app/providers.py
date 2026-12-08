@@ -36,7 +36,7 @@ def _config() -> dict:
         "openai_key": os.getenv("OPENAI_API_KEY", "").strip(),
         "openai_model": os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
         "gemini_key": os.getenv("GEMINI_API_KEY", "").strip(),
-        "gemini_model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        "gemini_model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         "gemini_base_url": os.getenv(
             "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
         ).rstrip("/"),

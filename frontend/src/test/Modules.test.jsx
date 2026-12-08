@@ -1,0 +1,157 @@
+import { render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import Automations from '../Automations'
+import QAScanner from '../QAScanner'
+import Security from '../Security'
+import SystemMonitor from '../SystemMonitor'
+import Trading from '../Trading'
+
+// Recharts needs layout APIs that jsdom does not implement. These smoke tests
+// only care that each module mounts and consumes its API data.
+vi.mock('recharts', async () => {
+  const React = await import('react')
+  const Box = ({ children }) => React.createElement('div', null, children)
+  const Empty = () => null
+
+  return {
+    ResponsiveContainer: Box,
+    LineChart: Box,
+    AreaChart: Box,
+    Line: Empty,
+    Area: Empty,
+    XAxis: Empty,
+    YAxis: Empty,
+    CartesianGrid: Empty,
+    Tooltip: Empty,
+    Legend: Empty
+  }
+})
+
+function response(body, { ok = true, status = 200 } = {}) {
+  return { ok, status, json: async () => body }
+}
+
+function installFetch(routes) {
+  const fetchMock = vi.fn(async input => {
+    const raw = typeof input === 'string' ? input : input?.url || ''
+    const path = raw.split('?')[0]
+
+    const entries = Object.entries(routes).sort(
+      ([left], [right]) => right.length - left.length
+    )
+
+    for (const [route, body] of entries) {
+      if (path === route || path.startsWith(`${route}/`)) {
+        return response(typeof body === 'function' ? body(path) : body)
+      }
+    }
+
+    throw new Error(`Unexpected request: ${raw}`)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('dashboard module smoke tests', () => {
+  it('renders Trading with account and mode data', async () => {
+    installFetch({
+      '/api/trading/status': {
+        mode: 'sim',
+        market_open: false,
+        kill: { engaged: false },
+        account: { equity: 10000, cash: 10000, day_pnl: 0 },
+        limits: {},
+        positions: [],
+        auto: { enabled: false }
+      },
+      '/api/trading/watchlist': { quotes: [] }
+    })
+
+    render(<Trading />)
+
+    expect(await screen.findByRole('heading', { name: 'Trading' })).toBeInTheDocument()
+    expect(await screen.findByText('SIMULATOR')).toBeInTheDocument()
+  })
+
+  it('renders Automations with the engine state', async () => {
+    installFetch({
+      '/api/automations': {
+        automations: [],
+        engine_enabled: true,
+        stats: { enabled: 0, runs: 0 },
+        timezone: 'UTC+00:00'
+      }
+    })
+
+    render(<Automations />)
+
+    expect(await screen.findByRole('heading', { name: 'Automation' })).toBeInTheDocument()
+    expect(await screen.findByText(/0 ENABLED/)).toBeInTheDocument()
+  })
+
+  it('renders Security with an empty overview', async () => {
+    installFetch({
+      '/api/security': {
+        open_counts: { high: 0, medium: 0, low: 0, info: 0 },
+        open_total: 0,
+        device_count: 0,
+        untrusted_devices: 0,
+        last_scan: null,
+        latest: null
+      },
+      '/api/security/findings': { findings: [] },
+      '/api/security/devices': { devices: [] },
+      '/api/security/runs': { runs: [] }
+    })
+
+    render(<Security />)
+
+    expect(await screen.findByRole('heading', { name: 'Cybersecurity Center' })).toBeInTheDocument()
+    expect(await screen.findByText('No scan yet')).toBeInTheDocument()
+  })
+
+  it('renders the QA scanner with empty history', async () => {
+    installFetch({ '/api/qa/scans': { scans: [] } })
+
+    render(<QAScanner />)
+
+    expect(await screen.findByRole('heading', { name: 'AI QA Scanner' })).toBeInTheDocument()
+    expect(await screen.findByText(/No scans yet/i)).toBeInTheDocument()
+  })
+
+  it('renders the system monitor with a snapshot', async () => {
+    installFetch({
+      '/api/monitor': {
+        snapshot: {
+          hostname: 'NEXUS-TEST',
+          platform: 'Windows',
+          uptime: 3600,
+          health: { status: 'healthy', alerts: [] },
+          cpu: { percent: 12.5, logical: 8, frequency_mhz: 3200, per_core: [10, 15] },
+          memory: { percent: 40, used: 4 * 1024 ** 3, total: 16 * 1024 ** 3 },
+          disks: [{
+            mountpoint: 'C:',
+            device: 'C:',
+            percent: 50,
+            used: 100,
+            total: 200,
+            free: 100
+          }],
+          network: { sent_per_sec: 1024, recv_per_sec: 2048 },
+          processes: []
+        },
+        samples: []
+      }
+    })
+
+    render(<SystemMonitor />)
+
+    expect(await screen.findByRole('heading', { name: 'System Monitor' })).toBeInTheDocument()
+    expect(await screen.findByText(/NEXUS-TEST/)).toBeInTheDocument()
+  })
+})

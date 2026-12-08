@@ -2,7 +2,10 @@
 #
 # - Rebuilds frontend/dist from scratch so stale hashed chunks cannot ship.
 # - Copies only source, runtime requirements, and the built frontend.
-# - Excludes .venv, node_modules, __pycache__, .env, databases, and backups.
+# - Excludes .venv, node_modules, __pycache__, .pytest_cache, .env,
+#   databases, and backups.
+# - Writes ZIP entries with forward slashes so the archive extracts correctly
+#   on Windows, Linux, and macOS.
 # - Includes an empty backend/data directory for first-run state.
 #
 # Usage:
@@ -76,11 +79,13 @@ try {
 
     Get-ChildItem $stage -Recurse -Directory -Filter "__pycache__" |
         Remove-Item -Recurse -Force
+    Get-ChildItem $stage -Recurse -Directory -Filter ".pytest_cache" |
+        Remove-Item -Recurse -Force
     Get-ChildItem $stage -Recurse -File -Include "*.pyc", "*.pyo" |
         Remove-Item -Force
 
     $junk = Get-ChildItem $stage -Recurse -Force | Where-Object {
-        $_.Name -in @(".env", ".venv", "node_modules") -or
+        $_.Name -in @(".env", ".venv", "node_modules", ".pytest_cache") -or
         $_.Name -like "*.db" -or
         $_.Name -like "*.db-wal" -or
         $_.Name -like "*.db-shm"
@@ -99,7 +104,52 @@ try {
     $zip = Join-Path $OutputDirectory ("NEXUS-v{0}.zip" -f $version)
     if (Test-Path $zip) { Remove-Item $zip -Force }
 
-    Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
+    # Compress-Archive writes backslash separators, which extract as literal
+    # filename characters on Linux and macOS. Build the archive explicitly with
+    # forward slashes to match the ZIP specification.
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    $zipStream = [System.IO.File]::Open(
+        $zip, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write
+    )
+
+    try {
+        $archive = [System.IO.Compression.ZipArchive]::new(
+            $zipStream,
+            [System.IO.Compression.ZipArchiveMode]::Create,
+            $true
+        )
+
+        try {
+            Get-ChildItem $stage -Recurse -File | ForEach-Object {
+                $relative = "NEXUS/" +
+                    $_.FullName.Substring($stage.Length + 1).Replace("\", "/")
+                $entry = $archive.CreateEntry(
+                    $relative,
+                    [System.IO.Compression.CompressionLevel]::Optimal
+                )
+                $entryStream = $entry.Open()
+
+                try {
+                    $fileStream = [System.IO.File]::OpenRead($_.FullName)
+
+                    try {
+                        $fileStream.CopyTo($entryStream)
+                    } finally {
+                        $fileStream.Dispose()
+                    }
+                } finally {
+                    $entryStream.Dispose()
+                }
+            }
+        } finally {
+            $archive.Dispose()
+        }
+    } finally {
+        $zipStream.Dispose()
+    }
+
     Write-Host ("Created {0} ({1:N0} bytes, {2} frontend assets)" -f $zip, (Get-Item $zip).Length, $distFiles.Count)
 } finally {
     Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue

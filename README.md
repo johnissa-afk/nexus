@@ -175,9 +175,11 @@ configured on this PC, and NEXUS stores only the public credential — never the
 PIN. The login screen then offers **Sign in with Windows Hello**, while the
 password form stays available as fallback.
 
-Windows Hello requires the browser origin to be `http://localhost:5173`.
-WebAuthn does not permit IP-address relying parties, so `127.0.0.1` shows an
-origin error by design. It also needs a Windows profile with Hello configured
+Windows Hello requires a browser origin of `http://localhost:5173` (the Vite
+dev server). If you serve the built `dist/` yourself on the backend port, add
+`http://localhost:8000` to `NEXUS_WEBAUTHN_ORIGINS`; the example config already
+does. WebAuthn does not permit IP-address relying parties, so `127.0.0.1` shows
+an origin error by design. It also needs a Windows profile with Hello configured
 and a TPM-backed environment; some RDP sessions and VMs cannot enroll.
 
 ### Sessions and activity
@@ -257,7 +259,8 @@ All `/api` routes require a signed-in session unless noted.
 - `POST /api/auth/sessions/revoke-others` - end every session except the current one
 - `GET /api/auth/activity` - recent security events (metadata only)
 - `GET /api/auth/webauthn/login/options`, `POST /api/auth/webauthn/login/verify` — public Windows Hello sign-in
-- `POST /api/auth/webauthn/register/options|verify` — signed-in Windows Hello enrollment
+- `POST /api/auth/webauthn/register/options` — signed-in: begin Windows Hello enrollment
+- `POST /api/auth/webauthn/register/verify` — signed-in: finish and store the credential
 - `GET /api/auth/webauthn/credentials`, `DELETE /api/auth/webauthn/credentials/{id}` — manage enrolled credentials
 
 **Core**
@@ -297,13 +300,16 @@ All `/api` routes require a signed-in session unless noted.
 - `GET /api/trading/status`, `GET /api/trading/orders?limit=20`, `POST /api/trading/mode`
 - `POST /api/trading/test-connection` — read-only broker check (sim, paper, or live)
 - `POST /api/trading/kill`, `PUT /api/trading/limits`
-- `GET /api/trading/watchlist`, `POST/DELETE /api/trading/watchlist/{symbol}`
+- `GET /api/trading/watchlist`
+- `POST /api/trading/watchlist/{symbol}` — add a symbol
+- `DELETE /api/trading/watchlist/{symbol}` — remove a symbol
 - `GET /api/trading/chart/{symbol}`, `POST /api/trading/size`
 - `POST /api/trading/orders/preview`, `POST /api/trading/orders`
 - `POST /api/trading/positions/{symbol}/close`, `POST /api/trading/flatten`
 - `POST /api/trading/backtest`
 - `GET /api/trading/auto`, `PUT /api/trading/auto/config`, `GET /api/trading/auto/preview`
-- `POST /api/trading/auto/enable|disable`
+- `POST /api/trading/auto/enable` — enable with authorization and confirmation
+- `POST /api/trading/auto/disable` — stop the auto-trader
 
 **Data**
 - `GET /api/backup` — local backup list, database size, backup directory
@@ -316,7 +322,8 @@ All `/api` routes require a signed-in session unless noted.
 
 **Alerts and trends**
 - `GET /api/alerts/rules`, `POST /api/alerts/rules`
-- `PATCH/DELETE /api/alerts/rules/{id}` — edit, enable/disable, or remove a rule
+- `PATCH /api/alerts/rules/{id}` — edit, enable, or disable a rule
+- `DELETE /api/alerts/rules/{id}` — remove a rule
 - `GET /api/alerts/events?limit=40` — recent delivered or suppressed alerts
 - `GET /api/trends?days=30` — series, latest point, seven-day baseline, and deltas
 - `POST /api/trends/capture` — record a sample immediately

@@ -1,6 +1,7 @@
 """Provider error classification and the Ollama fallback path."""
 
 import asyncio
+from pathlib import Path
 
 import httpx
 
@@ -16,6 +17,18 @@ class ProviderError(Exception):
 
 def kind(exc):
     return providers.classify_error(exc)["kind"]
+
+
+def test_gemini_model_default_matches_env_example(monkeypatch):
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    default = providers._config()["gemini_model"]
+
+    assert default == main.GEMINI_MODEL
+
+    example = (Path(__file__).resolve().parents[1] / ".env.example").read_text(
+        encoding="utf-8"
+    )
+    assert f"GEMINI_MODEL={default}" in example
 
 
 def test_quota_is_not_confused_with_rate_limiting():

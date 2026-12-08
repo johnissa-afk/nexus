@@ -4,6 +4,8 @@ __pycache__/
 .env
 node_modules/
 dist/
+.pytest_cache/
+.coverage
 .DS_Store
 backend/data/*
 !backend/data/.gitkeep
