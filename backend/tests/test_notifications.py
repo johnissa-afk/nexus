@@ -121,6 +121,24 @@ def test_duplicate_toasts_are_not_recorded_twice(monkeypatch):
     assert len(notifications.history()) == 1
 
 
+def test_first_toast_just_after_boot_is_not_a_duplicate(monkeypatch):
+    notifications.update_settings({"master": True, "security": True})
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    # time.monotonic() is a few seconds past zero on a freshly booted machine.
+    # The first toast must still be delivered, not treated as a repeat.
+    monkeypatch.setattr(notifications.time, "monotonic", lambda: 5.0)
+
+    assert notifications.notify("Boot", "first alert", "security")
+    assert len(calls) == 1
+    assert notifications.history()[0]["reason"] == "delivered"
+
+
 def test_history_can_be_cleared(monkeypatch):
     notifications.update_settings({"master": True})
 

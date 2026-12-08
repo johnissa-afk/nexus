@@ -264,9 +264,13 @@ def _is_duplicate(title: str, body: str) -> bool:
     now = time.monotonic()
 
     with _lock:
-        last = _recent.get(key, 0.0)
+        last = _recent.get(key)
 
-        if now - last < DUPLICATE_WINDOW_SECONDS:
+        # A missing entry means "never seen", not "seen at monotonic zero".
+        # time.monotonic() starts near zero on a freshly booted machine, so a
+        # numeric default of 0.0 made the first toast after boot look recent
+        # and silently dropped it.
+        if last is not None and now - last < DUPLICATE_WINDOW_SECONDS:
             return True
 
         _recent[key] = now
