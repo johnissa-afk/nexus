@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 
 import psutil
 
-from . import notifications, oui
+from . import alerts, notifications, oui
 from .db import connection
 
 IS_WINDOWS = platform.system() == "Windows"
@@ -1173,6 +1173,19 @@ async def run_quick_scan() -> dict:
             "; ".join(parts)[:200],
             "security",
             "warning",
+        )
+
+    new_devices = changes.get("new_devices") or []
+
+    if new_devices:
+        names = ", ".join(
+            (item.get("name") or item.get("hostname") or item.get("mac") or "unknown")
+            for item in new_devices[:5]
+        )
+        await alerts.fire_event(
+            "new_lan_device",
+            f"{len(new_devices)} new LAN device(s): {names}"[:220],
+            len(new_devices),
         )
 
     return {"changes": changes, "summary": summary}

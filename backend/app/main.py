@@ -14,6 +14,10 @@ import httpx
 from dotenv import load_dotenv
 from urllib.parse import urlsplit
 
+# Load backend/.env before importing local modules, which bind configuration
+# (database path, backup encryption, OUI, notifications) at import time.
+load_dotenv()
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,9 +25,10 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from . import auth, automations, db, marketdata, monitor, notifications, oui, providers, qa, security, trading
-
-load_dotenv()
+from . import (
+    alerts, auth, automations, db, jarvis_actions, marketdata, monitor,
+    notifications, oui, providers, qa, security, trading, trends,
+)
 
 logger = logging.getLogger("nexus")
 
@@ -57,6 +62,18 @@ AUTOMATION_TICK_SECONDS = float(
     os.getenv("AUTOMATION_TICK_SECONDS", "15")
 )
 
+ALERTS_ENABLED = os.getenv(
+    "ALERTS_ENABLED", "true"
+).strip().lower() not in {"0", "false", "no", "off"}
+ALERT_TICK_SECONDS = float(os.getenv("ALERT_TICK_SECONDS", "30"))
+TRENDS_ENABLED = os.getenv(
+    "TRENDS_ENABLED", "true"
+).strip().lower() not in {"0", "false", "no", "off"}
+TREND_TICK_SECONDS = float(os.getenv("TREND_TICK_SECONDS", "300"))
+AUTO_VERIFY_BACKUPS = os.getenv(
+    "NEXUS_AUTO_VERIFY_BACKUPS", "true"
+).strip().lower() not in {"0", "false", "no", "off"}
+
 DEFAULT_SYSTEM_PROMPT = """\
 You are JARVIS, the central AI assistant inside NEXUS, a local-first personal \
 command center running on the user's Windows 11 machine.
@@ -75,9 +92,13 @@ and time; every job must be explicitly authorized by the \
 user, and only the user can create or enable one through the UI. Cybersecurity \
 checks are read-only and QA scans are passive; both require the user's explicit \
 authorization. Trading defaults to a simulator, with paper and live modes gated. \
-You cannot scan networks, test websites, place trades, read files, run commands, \
-or create or change automations yourself. Never claim you performed an action; \
-if asked, say it requires the UI and describe what would be required.
+You may trigger only the allowlisted JARVIS actions: run an already-authorized \
+automation, run a read-only security scan, run an authorized passive QA scan, \
+save a local backup, verify the newest backup, or generate a system report. \
+Every action requires the user to type the exact confirmation phrase in the UI. \
+You cannot place trades, read arbitrary files, run shell commands, or create or \
+change automations. Never claim an action ran unless its result is included in \
+this conversation.
 
 The user is in control of this system. Warn clearly before suggesting anything \
 destructive or irreversible, and never present a guess as a verified fact."""
@@ -307,6 +328,16 @@ async def _run_action(job: dict) -> str:
             f"({result['size'] / 1024:.1f} KB) in {db.BACKUP_DIR}"
         )
 
+    if job["action"] == "backup_verify":
+        result = await asyncio.to_thread(db.verify_latest_backup)
+        counts = result.get("counts") or {}
+        return (
+            f"Backup verified: {result['name']} "
+            f"({result['integrity']}, restore test {result['restore_test']}, "
+            f"{counts.get('conversations', 0)} conversations, "
+            f"{'encrypted' if result['encrypted'] else 'plain'})."
+        )
+
     if job["action"] == "trading_digest":
         data = await trading.status()
         return _format_trading_digest(data)
@@ -412,6 +443,138 @@ async def _trading_worker() -> None:
         await asyncio.sleep(60)
 
 
+async def _signal_metrics(include_trading: bool = True) -> dict:
+    """Collect the values shared by the alert engine and trend history."""
+    snapshot = await asyncio.to_thread(monitor.quick_snapshot)
+    security_data = await asyncio.to_thread(security.overview)
+    scans = await asyncio.to_thread(qa.list_scans, 1)
+    latest_scan = scans[0] if scans else None
+    latest = None
+
+    if latest_scan and latest_scan.get("status") == "done":
+        detail = await asyncio.to_thread(qa.get_scan, latest_scan["id"])
+
+        if detail and detail.get("report"):
+            latest = detail
+
+    metrics = {
+        "cpu_percent": snapshot["cpu"]["percent"],
+        "memory_percent": snapshot["memory"]["percent"],
+        "disk_percent": max(
+            (disk["percent"] for disk in snapshot.get("disks") or []),
+            default=None,
+        ),
+        "open_findings": security_data.get("open_total", 0),
+        "high_findings": (security_data.get("open_counts") or {}).get("high", 0),
+        "untrusted_devices": security_data.get("untrusted_devices", 0),
+    }
+
+    if latest:
+        metrics["qa_score"] = latest.get("score")
+        comparison = (latest.get("report") or {}).get("comparison") or {}
+        metrics["qa_delta"] = comparison.get("delta")
+
+    if include_trading:
+        try:
+            trade = await asyncio.wait_for(trading.briefing(), timeout=6)
+        except Exception:
+            trade = {}
+
+        if trade.get("equity") is not None:
+            metrics["portfolio_equity"] = trade["equity"]
+        if trade.get("day_pnl") is not None:
+            metrics["day_pnl"] = trade["day_pnl"]
+        if trade.get("day_pnl_pct") is not None:
+            metrics["day_pnl_pct"] = trade["day_pnl_pct"]
+
+    return metrics
+
+
+async def _run_alert_automation(automation_id: str) -> str:
+    if not AUTOMATIONS_ENABLED:
+        raise ValueError("Automation engine is disabled.")
+
+    job = await asyncio.to_thread(automations.get_automation, automation_id)
+
+    if job is None:
+        raise ValueError("Alert automation was not found.")
+    if not job["authorized"]:
+        raise ValueError("Alert automation is not authorized.")
+    if automation_id in _running_jobs:
+        raise ValueError("Alert automation is already running.")
+
+    _running_jobs.add(automation_id)
+
+    try:
+        run = await _execute_job(job, "alert")
+    finally:
+        _running_jobs.discard(automation_id)
+
+    return f"{job['name']}: {run['status'] if run else 'finished'}"
+
+
+async def _alert_worker() -> None:
+    tick = 0
+
+    while True:
+        try:
+            if ALERTS_ENABLED:
+                metrics = await _signal_metrics(include_trading=(tick % 10 == 0))
+                triggered = await asyncio.to_thread(alerts.evaluate, metrics)
+                await alerts.dispatch_triggered(triggered)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Alert rule evaluation failed")
+
+        tick += 1
+        await asyncio.sleep(ALERT_TICK_SECONDS)
+
+
+async def _capture_trend() -> dict:
+    metrics = await _signal_metrics(include_trading=True)
+    return await asyncio.to_thread(trends.save_point, **metrics)
+
+
+async def _trend_worker() -> None:
+    while True:
+        try:
+            if TRENDS_ENABLED:
+                await _capture_trend()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Trend sample failed")
+
+        await asyncio.sleep(TREND_TICK_SECONDS)
+
+
+def _ensure_verify_job() -> None:
+    """Create the safe weekly backup-verification job once.
+
+    Verification is read-only and test-restores into a throwaway file, so it
+    does not need destructive-action confirmation. A user can still edit or
+    remove the job from Automation.
+    """
+    jobs = automations.list_automations()
+
+    if any(job["action"] == "backup_verify" for job in jobs):
+        return
+
+    automations.create_automation(
+        name="Verify newest backup",
+        action="backup_verify",
+        prompt="",
+        provider="ollama",
+        interval_minutes=10080,
+        authorized=True,
+        enabled=True,
+        schedule_type="time",
+        time_of_day="03:00",
+        days_of_week=[6],
+    )
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await asyncio.to_thread(db.init_db)
@@ -421,6 +584,13 @@ async def lifespan(_: FastAPI):
     await asyncio.to_thread(security.init_db)
     await asyncio.to_thread(trading.init_db)
     await asyncio.to_thread(qa.init_db)
+    await asyncio.to_thread(alerts.init_db)
+    await asyncio.to_thread(trends.init_db)
+    await asyncio.to_thread(alerts.ensure_defaults)
+    alerts.set_automation_runner(_run_alert_automation)
+
+    if AUTO_VERIFY_BACKUPS:
+        await asyncio.to_thread(_ensure_verify_job)
 
     if interrupted:
         await asyncio.to_thread(
@@ -443,12 +613,16 @@ async def lifespan(_: FastAPI):
 
     worker = asyncio.create_task(_automation_worker())
     trading_worker = asyncio.create_task(_trading_worker())
+    alert_worker = asyncio.create_task(_alert_worker())
+    trend_worker = asyncio.create_task(_trend_worker())
 
     try:
         yield
     finally:
         worker.cancel()
         trading_worker.cancel()
+        alert_worker.cancel()
+        trend_worker.cancel()
 
         if oui_task is not None:
             oui_task.cancel()
@@ -459,7 +633,7 @@ async def lifespan(_: FastAPI):
         for scan_task in list(qa._tasks.values()):
             scan_task.cancel()
 
-        for task in (worker, trading_worker):
+        for task in (worker, trading_worker, alert_worker, trend_worker):
             try:
                 await task
             except asyncio.CancelledError:
@@ -1011,6 +1185,11 @@ class ChatRequest(BaseModel):
     provider: Literal["openai", "ollama", "gemini"] = "ollama"
     message: str = Field(min_length=1, max_length=12000)
     conversation_id: str | None = Field(default=None, max_length=64)
+    # Optional confirmed action. The preview endpoint returns the exact phrase.
+    action: str | None = Field(default=None, max_length=40)
+    automation_id: str | None = Field(default=None, max_length=64)
+    target: str | None = Field(default=None, max_length=500)
+    confirm: str | None = Field(default=None, max_length=40)
 
 
 class PortScanRequest(BaseModel):
@@ -1046,6 +1225,41 @@ class NotificationSettingsBody(BaseModel):
 
 class NotificationTestBody(BaseModel):
     module: Literal["automation", "security", "qa", "trading", "system"] = "system"
+
+
+class BackupVerifyBody(BaseModel):
+    filename: str | None = Field(default=None, max_length=200)
+
+
+class AlertRuleBody(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    metric: str = Field(min_length=1, max_length=40)
+    operator: Literal[">", ">=", "<", "<=", "event"] = ">"
+    threshold: float = 0
+    duration_seconds: int = Field(default=0, ge=0, le=86400)
+    action: Literal["notify", "automation"] = "notify"
+    automation_id: str | None = Field(default=None, max_length=64)
+    enabled: bool = True
+    cooldown_seconds: int = Field(default=1800, ge=0, le=604800)
+
+
+class AlertRuleUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    metric: str | None = Field(default=None, min_length=1, max_length=40)
+    operator: Literal[">", ">=", "<", "<=", "event"] | None = None
+    threshold: float | None = None
+    duration_seconds: int | None = Field(default=None, ge=0, le=86400)
+    action: Literal["notify", "automation"] | None = None
+    automation_id: str | None = Field(default=None, max_length=64)
+    enabled: bool | None = None
+    cooldown_seconds: int | None = Field(default=None, ge=0, le=604800)
+
+
+class JarvisActionBody(BaseModel):
+    action: str = Field(min_length=1, max_length=40)
+    automation_id: str | None = Field(default=None, max_length=64)
+    target: str | None = Field(default=None, max_length=500)
+    confirm: str = Field(default="", max_length=40)
 
 
 class OrderBody(BaseModel):
@@ -1132,7 +1346,7 @@ class AutomationCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     action: Literal[
         "chat", "monitor_report", "security_scan", "qa_scan", "backup",
-        "trading_digest",
+        "backup_verify", "trading_digest",
     ] = "monitor_report"
     prompt: str = Field(default="", max_length=4000)
     target: str = Field(default="", max_length=500)
@@ -1150,7 +1364,7 @@ class AutomationUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     action: Literal[
         "chat", "monitor_report", "security_scan", "qa_scan", "backup",
-        "trading_digest",
+        "backup_verify", "trading_digest",
     ] | None = None
     prompt: str | None = Field(default=None, max_length=4000)
     target: str | None = Field(default=None, max_length=500)
@@ -1224,7 +1438,31 @@ async def backup_status():
         "database_size": await asyncio.to_thread(db.database_size),
         "directory": str(db.BACKUP_DIR),
         "keep": db.MAX_LOCAL_BACKUPS,
+        "encryption_enabled": db.BACKUP_ENCRYPTION,
     }
+
+
+@app.post("/api/backup/verify")
+async def verify_backup(request: BackupVerifyBody):
+    try:
+        if request.filename:
+            result = await asyncio.to_thread(db.verify_backup, request.filename)
+        else:
+            result = await asyncio.to_thread(db.verify_latest_backup)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(500, f"Could not verify the backup: {exc}") from exc
+
+    await asyncio.to_thread(
+        notifications.notify,
+        "Backup verified",
+        f"{result['name']} passed integrity and restore checks.",
+        "system",
+    )
+    return result
 
 
 @app.post("/api/backup", status_code=201)
@@ -1306,7 +1544,10 @@ async def restore_backup(request: BackupRestore):
             raise HTTPException(500, f"Could not restore the backup: {exc}") from exc
 
         # Re-apply migrations, then reset in-memory module state to the restored data.
-        for module in (db, auth, automations, notifications, security, trading, qa):
+        for module in (
+            db, auth, automations, notifications, security, trading, qa,
+            alerts, trends,
+        ):
             await asyncio.to_thread(module.init_db)
 
         # A restore must never silently disarm the kill switch. A snapshot taken
@@ -1376,6 +1617,205 @@ async def notification_test(request: NotificationTestBody):
 async def notification_clear():
     cleared = await asyncio.to_thread(notifications.clear_history)
     return {"cleared": cleared}
+
+
+# ---------------------------------------------------------- alerts + trends
+
+
+@app.get("/api/alerts/rules")
+async def alert_rules():
+    return {"rules": await asyncio.to_thread(alerts.list_rules)}
+
+
+@app.post("/api/alerts/rules", status_code=201)
+async def alert_rule_create(request: AlertRuleBody):
+    try:
+        rule = await asyncio.to_thread(
+            alerts.create_rule,
+            request.name,
+            request.metric,
+            request.operator,
+            request.threshold,
+            request.duration_seconds,
+            request.action,
+            request.automation_id,
+            request.enabled,
+            request.cooldown_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    return {"rule": rule}
+
+
+@app.patch("/api/alerts/rules/{rule_id}")
+async def alert_rule_update(rule_id: int, request: AlertRuleUpdate):
+    patch = request.model_dump(exclude_none=True)
+
+    try:
+        rule = await asyncio.to_thread(alerts.update_rule, rule_id, patch)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    if rule is None:
+        raise HTTPException(404, "Alert rule not found.")
+
+    return {"rule": rule}
+
+
+@app.delete("/api/alerts/rules/{rule_id}")
+async def alert_rule_delete(rule_id: int):
+    if not await asyncio.to_thread(alerts.delete_rule, rule_id):
+        raise HTTPException(404, "Alert rule not found.")
+
+    return {"deleted": True, "id": rule_id}
+
+
+@app.get("/api/alerts/events")
+async def alert_events(limit: int = 40):
+    return {"events": await asyncio.to_thread(alerts.history, limit)}
+
+
+@app.get("/api/trends")
+async def trend_history(days: int = 30):
+    return await asyncio.to_thread(trends.history, days)
+
+
+@app.post("/api/trends/capture", status_code=201)
+async def trend_capture():
+    return await _capture_trend()
+
+
+# ---------------------------------------------------------- JARVIS actions
+
+
+@app.get("/api/jarvis/actions")
+async def jarvis_action_list():
+    return await asyncio.to_thread(jarvis_actions.list_actions)
+
+
+@app.post("/api/jarvis/actions/preview")
+async def jarvis_action_preview(request: JarvisActionBody):
+    try:
+        preview = await asyncio.to_thread(
+            jarvis_actions.preview,
+            request.action,
+            request.automation_id,
+            request.target,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    return {"preview": preview, "confirmation_required": True}
+
+
+async def _execute_jarvis_action(preview: dict) -> dict:
+    action = preview["action"]
+    output = ""
+
+    if action == "automation":
+        if not AUTOMATIONS_ENABLED:
+            raise HTTPException(403, "Automation engine is disabled.")
+
+        automation_id = preview["automation_id"]
+        job = await asyncio.to_thread(automations.get_automation, automation_id)
+
+        if job is None:
+            raise HTTPException(404, "Automation not found.")
+        if not job["authorized"]:
+            raise HTTPException(403, "Automation is not authorized.")
+        if automation_id in _running_jobs:
+            raise HTTPException(409, "Automation is already running.")
+
+        _running_jobs.add(automation_id)
+
+        try:
+            run = await _execute_job(job, "jarvis")
+        finally:
+            _running_jobs.discard(automation_id)
+
+        output = (run or {}).get("output") or (
+            f"Run finished with status {(run or {}).get('status', 'unknown')}."
+        )
+    elif action == "security_scan":
+        if security.scan_lock.locked():
+            raise HTTPException(409, "A security scan is already running.")
+
+        async with security.scan_lock:
+            result = await security.run_quick_scan()
+
+        output = f"Security scan complete: {result['summary']}"
+    elif action == "qa_scan":
+        try:
+            started = await qa.start_scan(
+                preview["target"], authorized=True, max_pages=10
+            )
+        except qa.ScanError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+        output = (
+            f"QA scan started for {started['url']} (scan {started['scan_id']}). "
+            "Results appear in the QA Scanner module."
+        )
+    elif action == "backup":
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        result = await asyncio.to_thread(
+            db.backup_database,
+            db.BACKUP_DIR / f"nexus-{stamp}-{uuid.uuid4().hex[:6]}.db",
+        )
+        await asyncio.to_thread(db.prune_backups)
+        output = (
+            f"Backup saved: {result['name']} "
+            f"({result['size'] / 1024:.1f} KB)."
+        )
+    elif action == "backup_verify":
+        result = await asyncio.to_thread(db.verify_latest_backup)
+        output = (
+            f"Backup verified: {result['name']} "
+            f"({result['integrity']}, restore test {result['restore_test']})."
+        )
+    elif action == "monitor_report":
+        snapshot = await asyncio.to_thread(monitor.snapshot)
+        output = _format_monitor_report(snapshot)
+    else:
+        raise HTTPException(400, "That action is not allowlisted.")
+
+    await asyncio.to_thread(
+        notifications.notify,
+        f"JARVIS action: {preview['title']}",
+        " ".join(output.split())[:200],
+        preview.get("module") or "system",
+    )
+
+    return {
+        "action": action,
+        "automation_id": preview.get("automation_id"),
+        "title": preview["title"],
+        "output": output,
+    }
+
+
+@app.post("/api/jarvis/execute")
+async def jarvis_action_execute(request: JarvisActionBody):
+    try:
+        preview = await asyncio.to_thread(
+            jarvis_actions.preview,
+            request.action,
+            request.automation_id,
+            request.target,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    if not jarvis_actions.confirmed(preview, request.confirm):
+        raise HTTPException(
+            400,
+            f'Type "{preview["confirm"]}" exactly to confirm this action.',
+        )
+
+    result = await _execute_jarvis_action(preview)
+    await _capture_trend()
+    return result
 
 
 async def _ai_status_payload(force: bool = False) -> dict:
@@ -1785,27 +2225,70 @@ async def ai_chat(request: ChatRequest):
     )
 
     system_prompt, context_used = await _system_prompt_with_context()
+    action_result = None
+
+    if request.action:
+        try:
+            preview = await asyncio.to_thread(
+                jarvis_actions.preview,
+                request.action,
+                request.automation_id,
+                request.target,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        if not jarvis_actions.confirmed(preview, request.confirm):
+            raise HTTPException(
+                400,
+                f'Type "{preview["confirm"]}" exactly to confirm this action.',
+            )
+
+        action_result = await _execute_jarvis_action(preview)
 
     conversation = _conversation_payload(
         system_prompt, history, message
     )
+
+    if action_result:
+        conversation.insert(
+            len(conversation) - 1,
+            {
+                "role": "system",
+                "content": (
+                    "A confirmed NEXUS action was just executed. "
+                    f"{action_result['title']}: {action_result['output'][:1500]}"
+                ),
+            },
+        )
 
     try:
         reply, model, used_provider, notice = await _reply_with_fallback(
             request.provider, conversation
         )
     except ProviderFailure as failure:
-        info = failure.info
-        status_code = (
-            429 if info["kind"] in ("quota", "rate_limit")
-            else 503 if info["kind"] in ("config", "network")
-            else 502
+        if action_result is None:
+            info = failure.info
+            status_code = (
+                429 if info["kind"] in ("quota", "rate_limit")
+                else 503 if info["kind"] in ("config", "network")
+                else 502
+            )
+            label = providers.LABELS.get(failure.provider, failure.provider)
+            raise HTTPException(
+                status_code=status_code,
+                detail=f"{label}: {info['detail']}"
+            ) from failure
+
+        # The confirmed action already ran; never hide its result just because
+        # the conversational model is unavailable.
+        reply = (
+            f"Action completed: {action_result['title']}.\n\n"
+            f"{action_result['output']}"
         )
-        label = providers.LABELS.get(failure.provider, failure.provider)
-        raise HTTPException(
-            status_code=status_code,
-            detail=f"{label}: {info['detail']}"
-        ) from failure
+        model = "nexus-action"
+        used_provider = "nexus"
+        notice = "AI provider unavailable; showing the confirmed action result."
 
     if not reply:
         raise HTTPException(
@@ -1822,6 +2305,12 @@ async def ai_chat(request: ChatRequest):
         model
     )
 
+    suggested = (
+        []
+        if action_result
+        else await asyncio.to_thread(jarvis_actions.suggestions, message)
+    )
+
     return {
         "provider": used_provider,
         "requested_provider": request.provider,
@@ -1830,7 +2319,9 @@ async def ai_chat(request: ChatRequest):
         "context": context_used,
         "model": model,
         "reply": reply,
-        "conversation_id": conversation_id
+        "conversation_id": conversation_id,
+        "action_result": action_result,
+        "suggested_actions": suggested,
     }
 
 

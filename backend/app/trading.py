@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import psutil
 
-from . import backtest, marketdata, notifications
+from . import alerts, backtest, marketdata, notifications
 from .db import DB_PATH, connection
 
 NY = ZoneInfo("America/New_York")
@@ -510,6 +510,16 @@ class SimBroker:
                 "Simulator exit",
                 f"{position['symbol']} closed at {exit_price:.2f} ({why}).",
             )
+
+            if why == "stop":
+                asyncio.create_task(
+                    alerts.fire_event(
+                        "stop_loss_hit",
+                        f"{position['symbol']} stop hit at {exit_price:.2f}.",
+                        exit_price,
+                    )
+                )
+
             triggered.append(position["symbol"])
 
         return triggered

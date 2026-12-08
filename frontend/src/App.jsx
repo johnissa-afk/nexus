@@ -3,13 +3,16 @@ import {
   Activity, Bot, ShieldCheck, ScanSearch, TrendingUp,
   Monitor, Send, Cpu, Wifi, Terminal, Sparkles,
   ChevronDown, CircleDot, Plus, Trash2, Workflow,
-  Database, Download, RotateCcw, Search, LogOut
+  Database, Download, RotateCcw, Search, LogOut,
+  LineChart, ShieldAlert
 } from 'lucide-react'
 
 import NotificationCenter from './Notifications'
 import DailyBriefing from './DailyBriefing'
 import CommandPalette from './CommandPalette'
 import AccountPanel from './AccountPanel'
+import Alerts from './Alerts'
+import JarvisActions, { confirmAndExecute } from './JarvisActions'
 import Login from './Login'
 import { apiFetch, setUnauthorizedHandler } from './api'
 
@@ -18,6 +21,7 @@ const Automations = lazy(() => import('./Automations'))
 const Security = lazy(() => import('./Security'))
 const Trading = lazy(() => import('./Trading'))
 const QAScanner = lazy(() => import('./QAScanner'))
+const Trends = lazy(() => import('./Trends'))
 
 const modules = [
   { key: 'overview', name: 'JARVIS AI', description: 'Your AI command interface', icon: Bot, status: 'ACTIVE', active: true },
@@ -26,6 +30,7 @@ const modules = [
   { key: 'qa', name: 'AI QA Scanner', description: 'Authorized website quality analysis', icon: ScanSearch, status: 'ACTIVE', active: true },
   { key: 'trading', name: 'Trading Intelligence', description: 'Market analysis, backtests, paper and live trading', icon: TrendingUp, status: 'ACTIVE', active: true },
   { key: 'monitor', name: 'System Monitor', description: 'Local system health and telemetry', icon: Monitor, status: 'ACTIVE', active: true },
+  { key: 'trends', name: 'Trend History', description: 'Security, QA, and portfolio changes since last week', icon: LineChart, status: 'ACTIVE', active: true },
 ]
 
 const GREETING = {
@@ -68,6 +73,9 @@ export default function App() {
   const [backupBusy, setBackupBusy] = useState(false)
   const [backupInfo, setBackupInfo] = useState(null)
   const [backupError, setBackupError] = useState(null)
+  const [backupMeta, setBackupMeta] = useState(null)
+  const [verifyBusy, setVerifyBusy] = useState(null)
+  const [verifyResult, setVerifyResult] = useState(null)
   const [restoreBusy, setRestoreBusy] = useState(null)
   const [probing, setProbing] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -220,9 +228,35 @@ export default function App() {
 
       const data = await response.json()
       setBackups(data.backups ?? [])
+      setBackupMeta(data)
       setBackupError(null)
     } catch (error) {
       setBackupError(error.message)
+    }
+  }
+
+  async function verifyBackup(backup) {
+    setVerifyBusy(backup?.name || 'latest')
+    setVerifyResult(null)
+
+    try {
+      const response = await apiFetch('/api/backup/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: backup?.name || null })
+      })
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Could not verify the backup.')
+      }
+
+      setVerifyResult(data)
+      setBackupError(null)
+    } catch (error) {
+      setBackupError(error.message)
+    } finally {
+      setVerifyBusy(null)
     }
   }
 
@@ -338,6 +372,8 @@ export default function App() {
     setConversationId(null)
     setConversations([])
     setBackups([])
+    setBackupMeta(null)
+    setVerifyResult(null)
     setStatus(null)
     setPaletteOpen(false)
     setAccountOpen(false)
@@ -453,6 +489,35 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
+  function appendActionResult(text) {
+    setMessages(prev => [
+      ...prev,
+      { role: 'assistant', text, model: 'NEXUS action' }
+    ])
+  }
+
+  async function runSuggestedAction(item) {
+    if (sending) return
+
+    setSending(true)
+
+    try {
+      const result = await confirmAndExecute(item, appendActionResult)
+
+      if (result) {
+        refreshConversations()
+        refreshStatus()
+      }
+    } catch (error) {
+      setMessages(prev => [
+        ...prev,
+        { role: 'error', text: error.message }
+      ])
+    } finally {
+      setSending(false)
+    }
+  }
+
   async function sendMessage(e) {
     e.preventDefault()
 
@@ -496,7 +561,11 @@ export default function App() {
           text: data.reply,
           model: data.model,
           context: Boolean(data.context),
-          notice: data.notice || null
+          notice: data.notice || null,
+          suggestions: data.suggested_actions?.length
+            ? data.suggested_actions
+            : null,
+          actionResult: Boolean(data.action_result)
         }
       ])
 
@@ -636,7 +705,8 @@ export default function App() {
               : view === 'automations' ? 'AUTOMATION'
                 : view === 'security' ? 'CYBERSECURITY'
                   : view === 'trading' ? 'TRADING'
-                    : view === 'qa' ? 'QA SCANNER' : 'OVERVIEW'}</b>
+                    : view === 'trends' ? 'TREND HISTORY'
+                      : view === 'qa' ? 'QA SCANNER' : 'OVERVIEW'}</b>
           </div>
           <div className="top-status">
             <button
@@ -675,6 +745,10 @@ export default function App() {
           ) : view === 'automations' ? (
             <Suspense fallback={<div className="monitor-loading">Loading automations...</div>}>
               <Automations />
+            </Suspense>
+          ) : view === 'trends' ? (
+            <Suspense fallback={<div className="monitor-loading">Loading trend history...</div>}>
+              <Trends />
             </Suspense>
           ) : (
             <>
@@ -727,7 +801,7 @@ export default function App() {
               <span className="eyebrow">YOUR WORKSPACE</span>
               <h2>Modules</h2>
             </div>
-            <span className="muted">06 ACTIVE · 00 IN DEVELOPMENT</span>
+            <span className="muted">07 ACTIVE · 00 IN DEVELOPMENT</span>
           </div>
 
           <section className="module-grid">
@@ -792,11 +866,29 @@ export default function App() {
                 <Database size={13} />
                 {backupBusy ? 'SAVING...' : 'SAVE LOCAL COPY'}
               </button>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => verifyBackup(null)}
+                disabled={Boolean(verifyBusy) || backups.length === 0}
+              >
+                <ShieldAlert size={13} />
+                {verifyBusy === 'latest' ? ' VERIFYING...' : ' VERIFY LATEST'}
+              </button>
               <small className="muted">
                 {backups.length === 0
                   ? 'No local backups yet'
                   : `${backups.length} local backup${backups.length === 1 ? '' : 's'} · latest ${formatBackupTime(backups[0].created_at)}`}
+                {backupMeta?.encryption_enabled ? ' · AES-256 encryption ON' : ' · encryption off'}
               </small>
+              {verifyResult && (
+                <small className="backup-ok">
+                  Verified {verifyResult.name} · {verifyResult.integrity} · restore test {verifyResult.restore_test}
+                  {verifyResult.counts?.conversations != null
+                    ? ` · ${verifyResult.counts.conversations} conversations`
+                    : ''}
+                </small>
+              )}
             </div>
 
             <div className="backup-list">
@@ -813,8 +905,17 @@ export default function App() {
                     </span>
                     <span className="backup-size">{formatSize(backup.size)}</span>
                     <span className="backup-name" title={backup.name}>
-                      {backup.name}
+                      {backup.encrypted ? '🔒 ' : ''}{backup.name}
                     </span>
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() => verifyBackup(backup)}
+                      disabled={Boolean(verifyBusy) || Boolean(restoreBusy) || backupBusy}
+                    >
+                      <ShieldAlert size={12} />
+                      {verifyBusy === backup.name ? ' VERIFYING...' : ' VERIFY'}
+                    </button>
                     <button
                       type="button"
                       className="ghost-btn danger"
@@ -829,6 +930,8 @@ export default function App() {
               )}
             </div>
           </section>
+
+          <Alerts />
 
           <NotificationCenter />
 
@@ -889,6 +992,7 @@ export default function App() {
               </div>
 
               <div className="conversation-actions">
+                <JarvisActions onResult={appendActionResult} />
                 <button
                   type="button"
                   className="ghost-btn"
@@ -953,6 +1057,22 @@ export default function App() {
                     </span>
                     {item.notice && <small className="msg-notice">{item.notice}</small>}
                     <p>{item.text}</p>
+                    {item.suggestions?.length > 0 && (
+                      <div className="suggested-actions">
+                        <span className="eyebrow">SUGGESTED ACTIONS · CONFIRM TO RUN</span>
+                        {item.suggestions.map((suggestion, suggestionIndex) => (
+                          <button
+                            type="button"
+                            className="ghost-btn"
+                            key={`${suggestion.action}-${suggestion.automation_id || suggestionIndex}`}
+                            onClick={() => runSuggestedAction(suggestion)}
+                            disabled={sending}
+                          >
+                            {suggestion.title}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               ))}

@@ -3709,3 +3709,158 @@ a.ghost-btn {
     flex-wrap: wrap;
   }
 }
+
+/* ------------------------------------------------------- trends + alerts */
+
+.ghost-btn.active {
+  border-color: var(--cyan);
+  color: var(--cyan);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.trends-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.trend-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.trend-metrics {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.trend-card small.delta-good {
+  color: var(--green);
+}
+
+.trend-card small.delta-bad {
+  color: #f87171;
+}
+
+.trend-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.trend-chart {
+  min-height: 300px;
+}
+
+.empty-panel {
+  align-items: flex-start;
+}
+
+.alerts-panel {
+  gap: 14px;
+}
+
+.alert-rule-list,
+.alert-events {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.alert-rule,
+.alert-event {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(15, 24, 38, 0.55);
+}
+
+.alert-rule b,
+.alert-event b {
+  display: block;
+  font-size: 12px;
+}
+
+.alert-rule small,
+.alert-event small,
+.alert-event span {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.alert-rule-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.alert-form {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.alert-form input,
+.alert-form select {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #0a121e;
+  color: var(--text);
+  font: 11px monospace;
+}
+
+.alert-events {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.jarvis-actions {
+  position: relative;
+}
+
+.jarvis-action-panel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 30;
+  width: min(420px, 82vw);
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: #0c1522;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+}
+
+.jarvis-action-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.suggested-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border);
+}
+
+@media (max-width: 900px) {
+  .trend-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .trend-chart-grid,
+  .alert-form {
+    grid-template-columns: 1fr;
+  }
+}

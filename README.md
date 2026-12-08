@@ -39,8 +39,8 @@ NEXUS is a local-first dashboard with six active modules:
   processes, sampled every 3 seconds. Read-only; telemetry stays in memory on this machine.
 - Automation: run allowlisted jobs every N minutes, on chosen weekdays at a fixed
   local time, or once at a specific date and time. Actions are system reports,
-  AI prompts, security scans, authorized QA scans, local database backups, and
-  trading digests. Jobs can be edited in place (name, action, prompt/target,
+  AI prompts, security scans, authorized QA scans, local database backups,
+  backup verification, and trading digests. Jobs can be edited in place (name, action, prompt/target,
   schedule, authorization). One-off jobs pause themselves after running. Jobs are
   drafts until authorized; every run is logged; only allowlisted actions exist
   (no shell commands). A run missed by more than 15 minutes is skipped and logged
@@ -78,7 +78,35 @@ NEXUS is a local-first dashboard with six active modules:
   with a typed confirmation. A safety snapshot is written before every restore.
   A restore is refused while auto-trading, an automation, or a security/QA scan
   is running, and it always re-engages the kill switch so an older snapshot
-  cannot silently disarm it. Use the Backup panel on the Overview page.
+  cannot silently disarm it. The Backup panel can verify any snapshot: it runs
+  `PRAGMA integrity_check`, copies the file through SQLite's backup API into a
+  throwaway database, and counts expected tables, proving a restore would work
+  without touching live data. A weekly `backup_verify` job is created
+  automatically when none exists (Sunday 03:00 local by default); delete it and
+  set `NEXUS_AUTO_VERIFY_BACKUPS=false` if you do not want it. Optional AES-256-GCM encryption writes
+  `.db.enc` snapshots with a per-file salt; verification, restore, and the
+  backup list transparently decrypt them. Encryption covers backup snapshots;
+  SQLite has no built-in encryption for the live database file. Use the Backup
+  panel on the Overview page.
+- Alert rules: one engine for system, security, QA, and trading signals.
+  Threshold rules (for example CPU above 90% for five minutes) must stay true
+  for their chosen duration and honour a cooldown; discrete events (a new LAN
+  device or a stop-loss hit) fire immediately. Each rule either sends a desktop
+  notification or runs one already-authorized automation. Default rules are
+  seeded once and can be edited, disabled, or deleted in the Alert Rules panel.
+- Trend history: a background sampler records security findings, untrusted
+  devices, QA scores, and portfolio equity every few minutes (180-day
+  retention). The Trends page charts the series and compares the newest sample
+  with the closest sample at or before seven days ago, so "what changed since
+  last week" survives restarts. Points can also be captured on demand.
+- JARVIS actions: the assistant can trigger allowlisted work, not only answer
+  questions. Available actions are already-authorized automation jobs, a
+  read-only security scan, an authorized passive QA scan, a local backup,
+  backup verification, and a system report. Every action needs a preview and an
+  exact typed confirmation phrase (`RUN`, `SCAN`, `BACKUP`, `VERIFY`, or
+  `REPORT`) before it executes. The assistant may suggest an action from an
+  explicit request, but never runs one on its own, and the confirmed result is
+  shown even when the conversational model is unavailable.
 - Desktop notifications: Windows toasts when a scheduled automation finishes or
   fails, when a security scan finds new devices/ports, when a QA scan completes,
   and for trading events (orders, exits, kill switch, auto-trader changes).
@@ -193,7 +221,9 @@ npm test
 Tests use a throwaway database under the system temp folder; they never touch
 `backend/data/nexus.db`. Coverage includes the trading risk engine and order
 status alerts, schedule parsing and automation recovery, backup/restore guards,
-the authentication gate (hashing, sessions, idle expiry, throttle, password
+backup verification and encrypted round-trips, alert duration/cooldown and event
+dispatch, trend week-over-week deltas, JARVIS action preview/confirmation, the
+authentication gate (hashing, sessions, idle expiry, throttle, password
 rotation), and ARP/OUI parsing.
 
 The frontend suite runs on Vitest with React Testing Library and jsdom. It covers
@@ -281,6 +311,20 @@ All `/api` routes require a signed-in session unless noted.
 - `GET /api/backup/database` — download a consistent SQLite snapshot
 - `POST /api/backup/restore` — replace the database from a verified local snapshot
   (requires `"confirm": "RESTORE"`; saves a pre-restore copy first)
+- `POST /api/backup/verify` — integrity check plus a throwaway test restore for one
+  snapshot (`filename`) or the newest one
+
+**Alerts and trends**
+- `GET /api/alerts/rules`, `POST /api/alerts/rules`
+- `PATCH/DELETE /api/alerts/rules/{id}` — edit, enable/disable, or remove a rule
+- `GET /api/alerts/events?limit=40` — recent delivered or suppressed alerts
+- `GET /api/trends?days=30` — series, latest point, seven-day baseline, and deltas
+- `POST /api/trends/capture` — record a sample immediately
+
+**JARVIS actions**
+- `GET /api/jarvis/actions` — allowlisted actions and authorized automation jobs
+- `POST /api/jarvis/actions/preview` — resolve one action and its confirmation phrase
+- `POST /api/jarvis/execute` — run a previewed action after the exact phrase
 
 **Notifications**
 - `GET /api/notifications?limit=30` — recent events plus current settings
@@ -331,6 +375,18 @@ Notifications:
 Backups:
 - `NEXUS_BACKUP_DIR` — where local snapshots are written (default `backend/data/backups`)
 - `NEXUS_BACKUP_KEEP=10` — how many local copies to keep
+- `NEXUS_BACKUP_ENCRYPTION=false` — write AES-256-GCM `.db.enc` snapshots
+- `NEXUS_BACKUP_KEY` — optional urlsafe base64 32-byte key
+- `NEXUS_BACKUP_PASSPHRASE` — optional passphrase (PBKDF2-SHA256, 200k rounds)
+- `NEXUS_BACKUP_KEY_FILE` — key file location when neither key nor passphrase is set
+  (a random key is generated once); keep it private and backed up separately
+- `NEXUS_AUTO_VERIFY_BACKUPS=true` — create the weekly verify-restore job once
+
+Alerts and trends:
+- `ALERTS_ENABLED=true` — evaluate alert rules
+- `ALERT_TICK_SECONDS=30` — how often threshold rules sample
+- `TRENDS_ENABLED=true` — record trend points
+- `TREND_TICK_SECONDS=300` — sampling interval
 
 Security:
 - `NEXUS_OUI_PATH` — where the IEEE vendor registry is cached
@@ -357,6 +413,9 @@ NEXUS/
       main.py            API routes, chat providers, scheduler wiring
       db.py              SQLite helpers and database snapshots
       notifications.py   best-effort Windows toast alerts
+      alerts.py          shared threshold/event rule engine
+      trends.py          trend samples and weekly deltas
+      jarvis_actions.py  allowlisted JARVIS actions and confirmation
       monitor.py         psutil telemetry
       automations.py     automation storage and scheduling
       security.py        local/network security checks
@@ -380,6 +439,9 @@ NEXUS/
       Security.jsx
       QAScanner.jsx
       Trading.jsx
+      Trends.jsx
+      Alerts.jsx
+      JarvisActions.jsx
       styles.css
   scripts/
     package-release.ps1  clean release zip builder
@@ -389,10 +451,16 @@ NEXUS/
 ## Safety model
 - System Monitor is read-only: it samples psutil counters and never changes system state.
 - Automation is allowlisted and consent-based: only `monitor_report`, `chat`,
-  `security_scan`, `qa_scan`, `backup`, and `trading_digest` actions can exist, a job
-  must be authorized before it is enabled, and every run is recorded. QA scans require
-  a target you are authorized to test. Nothing can execute shell commands.
-  `AUTOMATIONS_ENABLED=false` disables scheduled runs.
+  `security_scan`, `qa_scan`, `backup`, `backup_verify`, and `trading_digest`
+  actions can exist, a job must be authorized before it is enabled, and every run
+  is recorded. QA scans require a target you are authorized to test. Nothing can
+  execute shell commands. `AUTOMATIONS_ENABLED=false` disables scheduled runs.
+- JARVIS can only request the same allowlisted actions. Each request is previewed
+  first and needs an exact typed phrase (`RUN`, `SCAN`, `BACKUP`, `VERIFY`, or
+  `REPORT`); suggestions never execute themselves. The assistant cannot place
+  trades, read arbitrary files, run commands, or edit automations.
+- Alert rules act only through desktop notifications or an already-authorized
+  automation. A rule cannot create work or bypass the automation authorization gate.
 - Cybersecurity scans are read-only and limited to this machine and private ranges.
   PowerShell is invoked only with fixed, hard-coded scripts. Port scans need explicit
   authorization and cannot target public addresses or hostnames.

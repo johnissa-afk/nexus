@@ -14,6 +14,7 @@ const ACTION_LABELS = {
   security_scan: 'Security scan',
   qa_scan: 'QA scan',
   backup: 'Local backup',
+  backup_verify: 'Backup verify',
   trading_digest: 'Trading digest'
 }
 
@@ -23,6 +24,7 @@ const ACTION_OPTIONS = [
   { value: 'security_scan', label: 'Security scan · devices & ports' },
   { value: 'qa_scan', label: 'QA scan · authorized website' },
   { value: 'backup', label: 'Local backup · database snapshot' },
+  { value: 'backup_verify', label: 'Backup verify · integrity + test restore' },
   { value: 'trading_digest', label: 'Trading digest · account summary' }
 ]
 

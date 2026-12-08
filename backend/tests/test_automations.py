@@ -201,7 +201,7 @@ def test_intermediate_action_check_is_migrated():
         ).fetchone()["sql"]
         old = sql.replace(
             "('chat', 'monitor_report', 'security_scan', 'qa_scan', "
-            "'backup', 'trading_digest')",
+            "'backup', 'backup_verify', 'trading_digest')",
             "('chat', 'monitor_report', 'security_scan', 'qa_scan')",
         )
         assert old != sql

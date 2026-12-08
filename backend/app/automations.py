@@ -21,6 +21,7 @@ ALLOWED_ACTIONS = (
     "security_scan",
     "qa_scan",
     "backup",
+    "backup_verify",
     "trading_digest",
 )
 MAX_RUNS_PER_AUTOMATION = 50
@@ -33,7 +34,7 @@ TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 _ACTION_CHECK = (
     "'chat', 'monitor_report', 'security_scan', 'qa_scan', 'backup', "
-    "'trading_digest'"
+    "'backup_verify', 'trading_digest'"
 )
 
 _AUTOMATION_COLUMNS = f"""
