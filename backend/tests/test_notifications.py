@@ -139,6 +139,90 @@ def test_first_toast_just_after_boot_is_not_a_duplicate(monkeypatch):
     assert notifications.history()[0]["reason"] == "delivered"
 
 
+def test_telegram_settings_round_trip_and_ready():
+    updated = notifications.update_settings({
+        "telegram_enabled": True,
+        "telegram_token": " 123456:ABC-DEF ",
+        "telegram_chat_id": " 987654321 ",
+    })
+
+    assert updated["telegram_enabled"] is True
+    assert updated["telegram_token"] == "123456:ABC-DEF"
+    assert updated["telegram_chat_id"] == "987654321"
+    assert updated["telegram_ready"] is True
+
+
+class _TelegramResponse:
+    def __init__(self, status, payload):
+        self.status_code = status
+        self._payload = payload
+        self.content = b"{}"
+
+    def json(self):
+        return self._payload
+
+
+def test_send_telegram_success_and_failure(monkeypatch):
+    monkeypatch.setattr(
+        notifications.httpx,
+        "post",
+        lambda *args, **kwargs: _TelegramResponse(200, {"ok": True}),
+    )
+    assert notifications._send_telegram("1:a", "42", "Title", "Body") is True
+
+    monkeypatch.setattr(
+        notifications.httpx,
+        "post",
+        lambda *args, **kwargs: _TelegramResponse(
+            400, {"ok": False, "description": "Bad Request"}
+        ),
+    )
+    assert notifications._send_telegram("1:a", "42", "Title", "Body") is False
+    assert notifications._send_telegram("", "42", "Title", "Body") is False
+
+
+def test_telegram_delivers_when_desktop_is_unavailable(monkeypatch):
+    notifications.update_settings({
+        "master": True,
+        "system": True,
+        "telegram_enabled": True,
+        "telegram_token": "1:a",
+        "telegram_chat_id": "42",
+    })
+    monkeypatch.setattr(notifications, "_powershell", lambda: None)
+
+    sent = []
+    monkeypatch.setattr(
+        notifications,
+        "_send_telegram",
+        lambda *args: sent.append(args) or True,
+    )
+
+    assert notifications.notify("Telegram", "delivered", "system") is True
+    assert len(sent) == 1
+    assert notifications.history()[0]["reason"] == "delivered"
+
+
+def test_telegram_test_channel_skips_desktop(monkeypatch):
+    notifications.update_settings({
+        "master": True,
+        "system": True,
+        "telegram_enabled": True,
+        "telegram_token": "1:a",
+        "telegram_chat_id": "42",
+    })
+
+    def fail_run(*args, **kwargs):
+        raise AssertionError("PowerShell should not run for a Telegram-only test")
+
+    monkeypatch.setattr(subprocess, "run", fail_run)
+    monkeypatch.setattr(notifications, "_send_telegram", lambda *args: True)
+
+    assert notifications.notify(
+        "Telegram test", "only telegram", "system", force=True, channel="telegram"
+    ) is True
+
+
 def test_history_can_be_cleared(monkeypatch):
     notifications.update_settings({"master": True})
 

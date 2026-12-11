@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Bell, BellOff, Eraser, RefreshCw, Send } from 'lucide-react'
 
 import { apiFetch } from './api'
@@ -37,6 +37,8 @@ export default function NotificationCenter() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const [notice, setNotice] = useState(null)
+  const [telegram, setTelegram] = useState({ token: '', chat: '' })
+  const telegramDirty = useRef(false)
 
   const load = useCallback(async () => {
     try {
@@ -49,6 +51,14 @@ export default function NotificationCenter() {
 
       setItems(data.items ?? [])
       setSettings(data.settings)
+      setTelegram(current => (
+        telegramDirty.current
+          ? current
+          : {
+              token: data.settings?.telegram_token ?? '',
+              chat: data.settings?.telegram_chat_id ?? ''
+            }
+      ))
       setError(null)
     } catch (err) {
       setError(err.message)
@@ -85,7 +95,7 @@ export default function NotificationCenter() {
     }
   }
 
-  async function testToast() {
+  async function testNotification(channel = 'desktop') {
     setBusy(true)
     setError(null)
     setNotice(null)
@@ -94,7 +104,7 @@ export default function NotificationCenter() {
       const response = await apiFetch('/api/notifications/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ module: 'system' })
+        body: JSON.stringify({ module: 'system', channel })
       })
       const data = await response.json()
 
@@ -104,6 +114,25 @@ export default function NotificationCenter() {
 
       setNotice(data.detail)
       await load()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function saveTelegram() {
+    setBusy(true)
+    setError(null)
+    setNotice(null)
+
+    try {
+      await update({
+        telegram_token: telegram.token.trim(),
+        telegram_chat_id: telegram.chat.trim()
+      })
+      telegramDirty.current = false
+      setNotice('Telegram settings saved.')
     } catch (err) {
       setError(err.message)
     } finally {
@@ -142,9 +171,10 @@ export default function NotificationCenter() {
           </span>
           <h3>Notification center</h3>
           <p className="muted">
-            Advisory Windows toasts for automations, security scans, QA, and
-            trading. Switching a module off never stops the underlying action;
-            the event is still recorded here.
+            Advisory notifications for automations, security scans, QA, and
+            trading. Windows toasts and Telegram share the same switches;
+            turning a module off never stops the underlying action, and the
+            event is still recorded here.
           </p>
         </div>
         <span className={settings?.master ? 'tag-active' : 'tag-planned'}>
@@ -210,8 +240,76 @@ export default function NotificationCenter() {
             />
           </div>
 
+          <div className="notify-telegram">
+            <span className="eyebrow notify-label">TELEGRAM</span>
+
+            <label className="switch-row">
+              <input
+                type="checkbox"
+                checked={ready ? settings.telegram_enabled : false}
+                disabled={!ready}
+                onChange={event => update({ telegram_enabled: event.target.checked })}
+              />
+              <span className="switch-track" aria-hidden="true" />
+              <span>Send to Telegram</span>
+              <small className={settings?.telegram_ready ? 'notify-ok' : 'notify-warning'}>
+                {settings?.telegram_ready
+                  ? 'Bot configured'
+                  : 'Add a bot token and chat ID'}
+              </small>
+            </label>
+
+            <input
+              type="password"
+              value={telegram.token}
+              placeholder="Bot token (123456:ABC-DEF...)"
+              autoComplete="off"
+              disabled={!ready}
+              onChange={event => {
+                telegramDirty.current = true
+                setTelegram(current => ({ ...current, token: event.target.value }))
+              }}
+            />
+            <input
+              type="text"
+              value={telegram.chat}
+              placeholder="Chat ID (e.g. 123456789)"
+              autoComplete="off"
+              disabled={!ready}
+              onChange={event => {
+                telegramDirty.current = true
+                setTelegram(current => ({ ...current, chat: event.target.value }))
+              }}
+            />
+
+            <div className="notification-actions">
+              <button type="button" className="ghost-btn" onClick={saveTelegram} disabled={!ready || busy}>
+                SAVE TELEGRAM
+              </button>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => testNotification('telegram')}
+                disabled={!settings?.telegram_ready || busy}
+              >
+                <Send size={12} /> TEST TELEGRAM
+              </button>
+            </div>
+
+            <small className="muted">
+              Create a bot with @BotFather, then start a chat with it and use
+              its numeric chat ID. Messages go directly from this PC to
+              Telegram; nothing is proxied.
+            </small>
+          </div>
+
           <div className="notification-actions">
-            <button type="button" className="ghost-btn" onClick={testToast} disabled={busy}>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => testNotification('desktop')}
+              disabled={busy}
+            >
               <Send size={12} /> TEST TOAST
             </button>
             <button type="button" className="ghost-btn" onClick={load} disabled={busy}>

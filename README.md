@@ -107,14 +107,15 @@ NEXUS is a local-first dashboard with six active modules:
   `REPORT`) before it executes. The assistant may suggest an action from an
   explicit request, but never runs one on its own, and the confirmed result is
   shown even when the conversational model is unavailable.
-- Desktop notifications: Windows toasts when a scheduled automation finishes or
-  fails, when a security scan finds new devices/ports, when a QA scan completes,
-  and for trading events (orders, exits, kill switch, auto-trader changes).
-  A Notification Center on the Overview page shows recent events (delivered or
-  suppressed), per-module switches, quiet hours, and a test-toast button.
-  Settings persist in SQLite; `NOTIFICATIONS_ENABLED` and
-  `TRADING_NOTIFICATIONS` only seed the defaults on first run. Suppression never
-  stops the underlying action.
+- Notifications: Windows toasts and an optional Telegram channel when a
+  scheduled automation finishes or fails, when a security scan finds new
+  devices/ports, when a QA scan completes, and for trading events (orders,
+  exits, kill switch, auto-trader changes). A Notification Center on the
+  Overview page shows recent events (delivered or suppressed), per-module
+  switches, quiet hours, Telegram bot settings, and per-channel test buttons.
+  Settings persist in SQLite; `NOTIFICATIONS_ENABLED`,
+  `TRADING_NOTIFICATIONS`, and the `TELEGRAM_*` values only seed the defaults
+  on first run. Suppression never stops the underlying action.
 - Daily briefing: an Overview card with open security findings, the next
   scheduled job, portfolio equity/day P&L and positions, and the latest QA score.
   Each tile opens its module; the card refreshes every minute and on demand.
@@ -334,10 +335,12 @@ All `/api` routes require a signed-in session unless noted.
 - `POST /api/jarvis/execute` — run a previewed action after the exact phrase
 
 **Notifications**
-- `GET /api/notifications?limit=30` — recent events plus current settings
-- `PUT /api/notifications/settings` — master, per-module switches, quiet hours
-- `POST /api/notifications/test` — force a toast (ignores switches and quiet hours)
-- `DELETE /api/notifications` — clear the history (settings are kept)
+- `GET /api/notifications?limit=30` - recent events plus current settings
+- `PUT /api/notifications/settings` - master, per-module switches, quiet hours,
+  Telegram bot token / chat ID and channel switch
+- `POST /api/notifications/test` - force a test to `desktop` or `telegram`
+  (ignores switches and quiet hours)
+- `DELETE /api/notifications` - clear the history (settings are kept)
 
 ## Environment (`backend/.env`)
 
@@ -378,6 +381,10 @@ Notifications:
   stores later changes in SQLite)
 - `TRADING_NOTIFICATIONS=true` — initial trading switch
 - `NEXUS_TOAST_APP_ID=NEXUS` — optional toast source name
+- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` — optional Telegram seed values
+  (the Notification Center stores its own)
+- `TELEGRAM_NOTIFICATIONS=true` — initial Telegram channel switch
+- `TELEGRAM_TIMEOUT_SECONDS=10` — Bot API request timeout
 
 Backups:
 - `NEXUS_BACKUP_DIR` — where local snapshots are written (default `backend/data/backups`)

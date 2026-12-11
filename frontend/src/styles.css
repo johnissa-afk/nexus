@@ -865,6 +865,34 @@ button, input, select {
   margin-top: 2px;
 }
 
+.notify-telegram {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid #1d2c3e;
+}
+
+.notify-telegram input[type="password"],
+.notify-telegram input[type="text"] {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid #2b3d54;
+  background: #0d1722;
+  color: #d7e2ee;
+  font: 11px monospace;
+}
+
+.notify-telegram input:disabled {
+  opacity: 0.5;
+}
+
+.notify-ok {
+  color: #7fe0bd;
+  font: 9px monospace;
+}
+
 .notify-chips {
   display: flex;
   flex-wrap: wrap;
