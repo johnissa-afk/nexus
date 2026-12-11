@@ -31,6 +31,81 @@ const ACTION_OPTIONS = [
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6]
 
+// Templates only prefill the form. The user still reviews, authorizes, and
+// saves, so nothing runs without explicit approval.
+const TEMPLATES = [
+  {
+    key: 'daily-backup',
+    name: 'Daily backup',
+    description: 'Snapshot the database every night and prune old copies.',
+    patch: {
+      name: 'Daily backup',
+      action: 'backup',
+      schedule_type: 'time',
+      time_of_day: '02:00',
+      days_of_week: ALL_DAYS,
+      prompt: '',
+      target: ''
+    }
+  },
+  {
+    key: 'weekly-verify',
+    name: 'Weekly backup verify',
+    description: 'Verify the newest backup with a test restore each Sunday.',
+    patch: {
+      name: 'Weekly backup verify',
+      action: 'backup_verify',
+      schedule_type: 'time',
+      time_of_day: '03:00',
+      days_of_week: [6],
+      prompt: '',
+      target: ''
+    }
+  },
+  {
+    key: 'daily-security',
+    name: 'Daily security scan',
+    description: 'Scan ports, devices, and posture every morning and alert on changes.',
+    patch: {
+      name: 'Daily security scan',
+      action: 'security_scan',
+      schedule_type: 'time',
+      time_of_day: '07:00',
+      days_of_week: ALL_DAYS,
+      prompt: '',
+      target: ''
+    }
+  },
+  {
+    key: 'daily-report',
+    name: 'Daily system report',
+    description: 'Capture CPU, memory, disk, and network health every morning.',
+    patch: {
+      name: 'Daily system report',
+      action: 'monitor_report',
+      schedule_type: 'time',
+      time_of_day: '08:00',
+      days_of_week: ALL_DAYS,
+      prompt: '',
+      target: ''
+    }
+  },
+  {
+    key: 'disk-review',
+    name: 'Disk cleanup review',
+    description: 'Weekly disk and startup report so you can decide what to clean up.',
+    patch: {
+      name: 'Disk cleanup review',
+      action: 'monitor_report',
+      schedule_type: 'time',
+      time_of_day: '09:00',
+      days_of_week: [0],
+      prompt: '',
+      target: ''
+    }
+  }
+]
+
 const INTERVALS = [
   { label: '15 min', value: 15 },
   { label: '1 hour', value: 60 },
@@ -171,7 +246,8 @@ export default function Automations() {
     time_of_day: '08:00',
     days_of_week: ALL_DAYS,
     run_at: defaultRunAt(),
-    authorized: false
+    authorized: false,
+    then_automation_id: ''
   })
   const [timezone, setTimezone] = useState('')
   const inFlight = useRef(false)
@@ -270,7 +346,8 @@ export default function Automations() {
           days_of_week: form.days_of_week,
           run_at: form.schedule_type === 'once' ? form.run_at : null,
           authorized: form.authorized,
-          enabled: form.authorized
+          enabled: form.authorized,
+          then_automation_id: form.then_automation_id || null
         })
       })
       const payload = await response.json()
@@ -290,7 +367,8 @@ export default function Automations() {
         time_of_day: '08:00',
         days_of_week: ALL_DAYS,
         run_at: defaultRunAt(),
-        authorized: false
+        authorized: false,
+        then_automation_id: ''
       })
       await load({ quiet: true })
     } catch (err) {
@@ -298,6 +376,11 @@ export default function Automations() {
     } finally {
       setBusyFor('create', false)
     }
+  }
+
+  const applyTemplate = template => {
+    setActionError(null)
+    setForm(current => ({ ...current, ...template.patch }))
   }
 
   const patchAutomation = async (id, changes) => {
@@ -415,7 +498,8 @@ export default function Automations() {
       run_at: automation.run_at
         ? toInputValue(new Date(automation.run_at))
         : defaultRunAt(),
-      authorized: automation.authorized
+      authorized: automation.authorized,
+      then_automation_id: automation.then_automation_id || ''
     })
   }
 
@@ -480,7 +564,8 @@ export default function Automations() {
           days_of_week: editForm.days_of_week,
           run_at: editForm.schedule_type === 'once' ? editForm.run_at : null,
           authorized: editForm.authorized,
-          enabled: editForm.authorized && automation.enabled
+          enabled: editForm.authorized && automation.enabled,
+          then_automation_id: editForm.then_automation_id || ''
         })
       })
       const payload = await response.json()
@@ -551,6 +636,24 @@ export default function Automations() {
               <h3><Plus size={15} /> Schedule a task</h3>
             </div>
           </div>
+
+          <label>TEMPLATES</label>
+          <div className="automation-templates">
+            {TEMPLATES.map(template => (
+              <button
+                key={template.key}
+                type="button"
+                className="template-chip"
+                title={template.description}
+                onClick={() => applyTemplate(template)}
+              >
+                {template.name}
+              </button>
+            ))}
+          </div>
+          <p className="muted">
+            Templates only fill in the form. Review it, authorize it, then save.
+          </p>
 
           <label htmlFor="automation-name">NAME</label>
           <input
@@ -742,6 +845,28 @@ export default function Automations() {
               </p>
             </>
           )}
+
+          <label htmlFor="automation-chain">AFTER SUCCESS, RUN (OPTIONAL)</label>
+          <select
+            id="automation-chain"
+            value={form.then_automation_id}
+            onChange={event =>
+              setForm(prev => ({ ...prev, then_automation_id: event.target.value }))}
+          >
+            <option value="">Nothing — stop after this job</option>
+            {automations
+              .filter(item => item.id !== editingId)
+              .map(item => (
+                <option key={item.id} value={item.id}>
+                  {item.name}
+                  {item.authorized ? '' : ' (draft)'}
+                </option>
+              ))}
+          </select>
+          <p className="muted">
+            Chaining only runs the next job when this one succeeds. Each chained
+            job must already be authorized, and loops are rejected.
+          </p>
 
           <label className="authorize">
             <input
@@ -1026,6 +1151,29 @@ export default function Automations() {
                         </span>
                       </div>
                     )}
+
+                    <label htmlFor="automation-chain-edit">
+                      AFTER SUCCESS, RUN (OPTIONAL)
+                    </label>
+                    <select
+                      id="automation-chain-edit"
+                      value={editForm.then_automation_id}
+                      onChange={event =>
+                        setEditForm(prev => ({
+                          ...prev,
+                          then_automation_id: event.target.value
+                        }))}
+                    >
+                      <option value="">Nothing — stop after this job</option>
+                      {automations
+                        .filter(item => item.id !== editingId)
+                        .map(item => (
+                          <option key={item.id} value={item.id}>
+                            {item.name}
+                            {item.authorized ? '' : ' (draft)'}
+                          </option>
+                        ))}
+                    </select>
 
                     <label className="authorize">
                       <input

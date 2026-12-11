@@ -266,3 +266,50 @@ def test_scheduled_security_scan_skips_when_lock_is_held(monkeypatch):
 
     asyncio.run(scenario())
     assert calls == []
+
+
+def _make_job(name, then=None):
+    automations.init_db()
+    return automations.create_automation(
+        name=name,
+        action="backup",
+        prompt="",
+        provider="ollama",
+        interval_minutes=60,
+        authorized=True,
+        enabled=True,
+        then_automation_id=then,
+    )
+
+
+def test_chain_persists_and_is_cleaned_on_delete():
+    first = _make_job("First")
+    second = _make_job("Second", then=first["id"])
+
+    assert second["then_automation_id"] == first["id"]
+    assert automations.get_automation(second["id"])["then_automation_id"] == first["id"]
+
+    assert automations.delete_automation(first["id"]) is True
+    assert automations.get_automation(second["id"])["then_automation_id"] is None
+
+
+def test_chain_rejects_self_reference():
+    job = _make_job("Self")
+
+    with pytest.raises(ValueError):
+        automations.update_automation(job["id"], {"then_automation_id": job["id"]})
+
+
+def test_chain_rejects_loops():
+    first = _make_job("A")
+    second = _make_job("B", then=first["id"])
+
+    with pytest.raises(ValueError):
+        automations.update_automation(
+            first["id"], {"then_automation_id": second["id"]}
+        )
+
+
+def test_chain_rejects_missing_target():
+    with pytest.raises(ValueError):
+        _make_job("Orphan", then="does-not-exist")

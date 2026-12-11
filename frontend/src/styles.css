@@ -2180,6 +2180,29 @@ button.nav-item:not(.selected):hover {
   background: rgba(96, 215, 236, .07);
 }
 
+.automation-templates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.template-chip {
+  padding: 5px 9px;
+  border: 1px dashed var(--border-soft);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font: 9.5px monospace;
+  letter-spacing: .5px;
+  cursor: pointer;
+}
+
+.template-chip:hover {
+  border-color: #28647a;
+  color: var(--cyan);
+  background: rgba(96, 215, 236, .07);
+}
+
 .authorize {
   display: flex !important;
   flex-direction: row;

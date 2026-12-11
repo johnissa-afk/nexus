@@ -55,7 +55,8 @@ _AUTOMATION_COLUMNS = f"""
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
     last_run_at      TEXT,
-    next_run_at      TEXT
+    next_run_at      TEXT,
+    then_automation_id TEXT
 """
 
 SCHEMA = f"""
@@ -101,13 +102,15 @@ def _migrate_action_check(conn) -> None:
             INSERT INTO automations_new (
                 id, name, action, prompt, target, provider, interval_minutes,
                 schedule_type, time_of_day, days_of_week, run_at, enabled,
-                authorized, created_at, updated_at, last_run_at, next_run_at
+                authorized, created_at, updated_at, last_run_at, next_run_at,
+                then_automation_id
             )
             SELECT
                 id, name, action, COALESCE(prompt, ''),
                 COALESCE(target, ''), provider, interval_minutes, schedule_type,
                 time_of_day, days_of_week, run_at, enabled, authorized,
-                created_at, updated_at, last_run_at, next_run_at
+                created_at, updated_at, last_run_at, next_run_at,
+                then_automation_id
               FROM automations;
             DROP TABLE automations;
             ALTER TABLE automations_new RENAME TO automations;
@@ -169,6 +172,7 @@ def init_db() -> int:
             ("days_of_week", "TEXT NOT NULL DEFAULT '0,1,2,3,4,5,6'"),
             ("run_at", "TEXT"),
             ("target", "TEXT NOT NULL DEFAULT ''"),
+            ("then_automation_id", "TEXT"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE automations ADD COLUMN {name} {definition}")
@@ -316,6 +320,35 @@ def _validate_action_fields(action: str, prompt: str, target: str) -> None:
             raise ValueError("Enter a valid http:// or https:// address.")
 
 
+def _validate_chain(automation_id: str, then_id: str | None) -> None:
+    """Reject self-links, missing targets, and loops in the success chain."""
+    if not then_id:
+        return
+
+    if then_id == automation_id:
+        raise ValueError("An automation cannot chain to itself.")
+
+    seen = {automation_id}
+    cursor = then_id
+
+    for _ in range(20):
+        if cursor in seen:
+            raise ValueError("That chain would create a loop.")
+
+        seen.add(cursor)
+        item = get_automation(cursor)
+
+        if item is None:
+            raise ValueError("The chained automation does not exist.")
+
+        cursor = item.get("then_automation_id")
+
+        if not cursor:
+            return
+
+    raise ValueError("The chain is too long (maximum 20 steps).")
+
+
 def create_automation(
     name: str,
     action: str,
@@ -329,6 +362,7 @@ def create_automation(
     days_of_week: str | list | None = None,
     run_at: str | None = None,
     target: str = "",
+    then_automation_id: str | None = None,
 ) -> dict:
     schedule_type, time_of_day, days_of_week, run_at = normalize_schedule(
         schedule_type, time_of_day, days_of_week, run_at
@@ -338,6 +372,8 @@ def create_automation(
         raise ValueError(f"Action '{action}' is not permitted.")
 
     _validate_action_fields(action, prompt, target)
+    then_automation_id = (then_automation_id or "").strip() or None
+    _validate_chain("", then_automation_id)
 
     if enabled and not authorized:
         raise ValueError("An automation must be authorized before it can run.")
@@ -362,6 +398,7 @@ def create_automation(
         "updated_at": _iso(now),
         "last_run_at": None,
         "next_run_at": None,
+        "then_automation_id": then_automation_id,
     }
     automation["next_run_at"] = compute_next_run(automation, now) if enabled and authorized else None
 
@@ -372,12 +409,12 @@ def create_automation(
                 id, name, action, prompt, target, provider, interval_minutes,
                 schedule_type, time_of_day, days_of_week, run_at,
                 enabled, authorized, created_at, updated_at,
-                last_run_at, next_run_at
+                last_run_at, next_run_at, then_automation_id
             ) VALUES (
                 :id, :name, :action, :prompt, :target, :provider, :interval_minutes,
                 :schedule_type, :time_of_day, :days_of_week, :run_at,
                 :enabled, :authorized, :created_at, :updated_at,
-                :last_run_at, :next_run_at
+                :last_run_at, :next_run_at, :then_automation_id
             )
             """,
             automation,
@@ -432,7 +469,11 @@ def update_automation(automation_id: str, changes: dict) -> dict | None:
         raise ValueError(f"Action '{merged['action']}' is not permitted.")
 
     merged["target"] = (merged.get("target") or "").strip()
+    merged["then_automation_id"] = (
+        merged.get("then_automation_id") or ""
+    ).strip() or None
     _validate_action_fields(merged["action"], merged["prompt"], merged["target"])
+    _validate_chain(automation_id, merged["then_automation_id"])
 
     if not merged["authorized"]:
         merged["enabled"] = False
@@ -479,7 +520,7 @@ def update_automation(automation_id: str, changes: dict) -> dict | None:
                SET name = ?, action = ?, prompt = ?, target = ?, provider = ?,
                    interval_minutes = ?, schedule_type = ?, time_of_day = ?,
                    days_of_week = ?, run_at = ?, enabled = ?, authorized = ?,
-                   updated_at = ?, next_run_at = ?
+                   updated_at = ?, next_run_at = ?, then_automation_id = ?
              WHERE id = ?
             """,
             (
@@ -497,6 +538,7 @@ def update_automation(automation_id: str, changes: dict) -> dict | None:
                 int(merged["authorized"]),
                 _iso(now),
                 merged["next_run_at"],
+                merged["then_automation_id"],
                 automation_id,
             ),
         )
@@ -506,6 +548,11 @@ def update_automation(automation_id: str, changes: dict) -> dict | None:
 
 def delete_automation(automation_id: str) -> bool:
     with connection() as conn:
+        conn.execute(
+            "UPDATE automations SET then_automation_id = NULL "
+            "WHERE then_automation_id = ?",
+            (automation_id,),
+        )
         cursor = conn.execute(
             "DELETE FROM automations WHERE id = ?",
             (automation_id,),

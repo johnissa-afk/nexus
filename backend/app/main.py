@@ -345,7 +345,7 @@ async def _run_action(job: dict) -> str:
     raise ValueError(f"Action '{job['action']}' is not permitted.")
 
 
-async def _execute_job(job: dict, trigger: str) -> dict | None:
+async def _execute_job(job: dict, trigger: str, chain: tuple[str, ...] = ()) -> dict | None:
     run_id = await asyncio.to_thread(
         automations.start_run, job["id"], trigger
     )
@@ -392,6 +392,42 @@ async def _execute_job(job: dict, trigger: str) -> dict | None:
                 "automation",
                 "warning",
             )
+
+    # On success, optionally continue the chain. Loops are rejected when the
+    # chain is saved and guarded again here for older rows.
+    next_id = (job.get("then_automation_id") or "").strip()
+
+    if run and run["status"] == "success" and next_id:
+        if next_id in chain or next_id == job["id"]:
+            logger.warning(
+                "Automation '%s': chain to %s skipped (loop)", job.get("name"), next_id
+            )
+        elif next_id in _running_jobs:
+            logger.info(
+                "Automation '%s': chained job %s is already running",
+                job.get("name"),
+                next_id,
+            )
+        else:
+            next_job = await asyncio.to_thread(
+                automations.get_automation, next_id
+            )
+
+            if next_job is None or not next_job.get("authorized"):
+                logger.warning(
+                    "Automation '%s': chained job %s is missing or unauthorized",
+                    job.get("name"),
+                    next_id,
+                )
+            else:
+                _running_jobs.add(next_id)
+
+                try:
+                    await _execute_job(
+                        next_job, "chain", (*chain, job["id"])
+                    )
+                finally:
+                    _running_jobs.discard(next_id)
 
     return run
 
@@ -1364,6 +1400,7 @@ class AutomationCreate(BaseModel):
     run_at: str | None = Field(default=None, max_length=32)
     authorized: bool = False
     enabled: bool = False
+    then_automation_id: str | None = Field(default=None, max_length=64)
 
 
 class AutomationUpdate(BaseModel):
@@ -1382,6 +1419,7 @@ class AutomationUpdate(BaseModel):
     run_at: str | None = Field(default=None, max_length=32)
     authorized: bool | None = None
     enabled: bool | None = None
+    then_automation_id: str | None = Field(default=None, max_length=64)
 
 
 def _title_from(message: str) -> str:
@@ -2382,6 +2420,7 @@ async def create_automation(request: AutomationCreate):
             request.days_of_week,
             request.run_at,
             request.target,
+            request.then_automation_id,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

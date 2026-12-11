@@ -43,7 +43,10 @@ NEXUS is a local-first dashboard with six active modules:
   backup verification, and trading digests. Jobs can be edited in place (name, action, prompt/target,
   schedule, authorization). One-off jobs pause themselves after running. Jobs are
   drafts until authorized; every run is logged; only allowlisted actions exist
-  (no shell commands). A run missed by more than 15 minutes is skipped and logged
+  (no shell commands). Success chains let one job trigger another authorized job,
+  with self-links and loops rejected. Ready-made templates (daily backup, weekly
+  verify, daily security scan, reports) prefill the form but still require review
+  and authorization before saving. A run missed by more than 15 minutes is skipped and logged
   instead of running late (a missed one-off is paused). If the backend stops while
   a run is executing, startup marks it as interrupted rather than rerunning it;
   review the run history and start it again explicitly. A database-level claim
