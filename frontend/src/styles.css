@@ -3883,6 +3883,20 @@ a.ghost-btn {
   min-height: 300px;
 }
 
+.trend-chart-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 18px 4px;
+  min-height: 220px;
+}
+
+.trend-chart-empty p {
+  max-width: 520px;
+  margin: 0;
+}
+
 .empty-panel {
   align-items: flex-start;
 }

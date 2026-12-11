@@ -81,6 +81,15 @@ export default function Trends() {
     day: label(point.captured_at)
   }))
 
+  const hasSecurity = points.some(
+    point => point.security_open != null || point.security_high != null
+  )
+
+  async function capture() {
+    await apiFetch('/api/trends/capture', { method: 'POST' })
+    await load(days)
+  }
+
   return (
     <section className="trends-page">
       <div className="section-heading">
@@ -167,17 +176,30 @@ export default function Trends() {
               <h3>Security findings</h3>
               <small className="muted">Open and high-severity findings over time</small>
             </div>
-            <ResponsiveContainer width="100%" height={240}>
-              <LineChart data={points}>
-                <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" />
-                <XAxis dataKey="day" stroke="#64748b" tick={{ fontSize: 11 }} />
-                <YAxis allowDecimals={false} stroke="#64748b" tick={{ fontSize: 11 }} />
-                <Tooltip contentStyle={{ background: '#0f172a', border: '1px solid #1e293b' }} />
-                <Legend />
-                <Line type="monotone" dataKey="security_open" name="Open" stroke="#38bdf8" dot={false} />
-                <Line type="monotone" dataKey="security_high" name="High" stroke="#f87171" dot={false} />
-              </LineChart>
-            </ResponsiveContainer>
+            {hasSecurity ? (
+              <ResponsiveContainer width="100%" height={240}>
+                <LineChart data={points}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" />
+                  <XAxis dataKey="day" stroke="#64748b" tick={{ fontSize: 11 }} />
+                  <YAxis allowDecimals={false} stroke="#64748b" tick={{ fontSize: 11 }} />
+                  <Tooltip contentStyle={{ background: '#0f172a', border: '1px solid #1e293b' }} />
+                  <Legend />
+                  <Line type="monotone" dataKey="security_open" name="Open" stroke="#38bdf8" dot={{ r: 2 }} />
+                  <Line type="monotone" dataKey="security_high" name="High" stroke="#f87171" dot={{ r: 2 }} />
+                </LineChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="trend-chart-empty">
+                <p className="muted">
+                  Security counts were not being recorded before this update, so
+                  older samples are blank. Capture a sample now to start the
+                  series; the background sampler then keeps it going.
+                </p>
+                <button type="button" className="ghost-btn" onClick={capture}>
+                  <Activity size={12} /> CAPTURE NOW
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="trend-chart-grid">

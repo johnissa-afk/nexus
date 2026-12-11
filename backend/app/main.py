@@ -586,7 +586,19 @@ async def _alert_worker() -> None:
 
 async def _capture_trend() -> dict:
     metrics = await _signal_metrics(include_trading=True)
-    return await asyncio.to_thread(trends.save_point, **metrics)
+    # The alert engine names these open_findings/high_findings; the trend
+    # table stores them as security_open/security_high.
+    point = {
+        "security_open": metrics.get("open_findings"),
+        "security_high": metrics.get("high_findings"),
+        "untrusted_devices": metrics.get("untrusted_devices"),
+        "qa_score": metrics.get("qa_score"),
+        "qa_delta": metrics.get("qa_delta"),
+        "portfolio_equity": metrics.get("portfolio_equity"),
+        "day_pnl": metrics.get("day_pnl"),
+        "day_pnl_pct": metrics.get("day_pnl_pct"),
+    }
+    return await asyncio.to_thread(trends.save_point, **point)
 
 
 async def _trend_worker() -> None:
