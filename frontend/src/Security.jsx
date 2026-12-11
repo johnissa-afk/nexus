@@ -141,6 +141,7 @@ export default function Security() {
   const ports = latest?.ports?.ports ?? []
   const posture = latest?.posture
   const exposedCount = ports.filter(item => item.exposed).length
+  const diff = overview?.last_scan?.diff
 
   return (
     <section className="monitor">
@@ -492,6 +493,78 @@ export default function Security() {
           </div>
         )}
       </article>
+
+      {overview?.last_scan && (
+        <article className="panel">
+          <div className="panel-head">
+            <div>
+              <span className="eyebrow">CHANGES SINCE LAST SCAN</span>
+              <h3>Scan diff</h3>
+            </div>
+            <span className="muted">
+              {formatWhen(overview.last_scan.finished_at || overview.last_scan.started_at)}
+            </span>
+          </div>
+
+          {diff?.changed ? (
+            <div className="sec-rows">
+              {(diff.new_devices || []).map(device => (
+                <div className="sec-row" key={`dev-${device.mac}`}>
+                  <span>
+                    New device on network · {device.name || device.ip}
+                    <small className="muted"> · {device.vendor || device.mac}</small>
+                  </span>
+                  <span className="amber">{device.ip || '—'}</span>
+                </div>
+              ))}
+
+              {(diff.new_ports || []).length > 0 && (
+                <div className="sec-row">
+                  <span>New listening port(s)</span>
+                  <span className="amber">{diff.new_ports.join(', ')}</span>
+                </div>
+              )}
+
+              {(diff.new_autoruns || []).map(item => (
+                <div className="sec-row" key={`auto-${item.fingerprint || item.name}`}>
+                  <span>
+                    New startup entry · {item.name}
+                    <small className="muted"> · {item.location}</small>
+                  </span>
+                  <span className="amber">NEW</span>
+                </div>
+              ))}
+
+              {(diff.returned_devices || []).length > 0 && (
+                <div className="sec-row">
+                  <span>Trusted device back online</span>
+                  <span className="green">
+                    {diff.returned_devices.map(item => item.name || item.mac).join(', ')}
+                  </span>
+                </div>
+              )}
+
+              {(diff.ip_changes || []).map(item => (
+                <div className="sec-row" key={`ip-${item.mac}`}>
+                  <span>IP address changed · {item.name || item.mac}</span>
+                  <span className="amber">{item.previous_ip} → {item.ip}</span>
+                </div>
+              ))}
+
+              {(diff.went_offline || []).length > 0 && (
+                <div className="sec-row">
+                  <span>Device(s) no longer present</span>
+                  <span className="muted">{diff.went_offline.length}</span>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="sec-empty">
+              <CircleCheck size={12} /> No changes since the previous scan.
+            </div>
+          )}
+        </article>
+      )}
 
       <article className="panel">
         <div className="panel-head">

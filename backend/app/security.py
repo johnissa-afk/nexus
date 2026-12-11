@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS security_runs (
     target      TEXT,
     status      TEXT NOT NULL,
     summary     TEXT,
+    diff        TEXT,
     error       TEXT,
     started_at  TEXT NOT NULL,
     finished_at TEXT
@@ -166,6 +167,14 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE security_devices ADD COLUMN present INTEGER NOT NULL DEFAULT 1"
             )
+
+        run_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(security_runs)")
+        }
+
+        if "diff" not in run_columns:
+            conn.execute("ALTER TABLE security_runs ADD COLUMN diff TEXT")
 
         # Fill vendor names for devices recorded before this column existed.
         for row in conn.execute(
@@ -218,15 +227,28 @@ def _start_run(kind: str, target: str | None = None) -> int:
         return cursor.lastrowid
 
 
-def _finish_run(run_id: int, status: str, summary: str = "", error: str = "") -> None:
+def _finish_run(
+    run_id: int,
+    status: str,
+    summary: str = "",
+    error: str = "",
+    diff: dict | None = None,
+) -> None:
     with connection() as conn:
         conn.execute(
             """
             UPDATE security_runs
-               SET status = ?, summary = ?, error = ?, finished_at = ?
+               SET status = ?, summary = ?, diff = ?, error = ?, finished_at = ?
              WHERE id = ?
             """,
-            (status, summary or None, error or None, _now(), run_id),
+            (
+                status,
+                summary or None,
+                json.dumps(diff) if diff is not None else None,
+                error or None,
+                _now(),
+                run_id,
+            ),
         )
         conn.execute(
             """
@@ -262,12 +284,28 @@ def _load_snapshot() -> dict | None:
         return None
 
 
+def _run_dict(row) -> dict:
+    """A run row with its stored JSON diff decoded for the API/UI."""
+    item = dict(row)
+
+    raw = item.pop("diff", None)
+    item["diff"] = None
+
+    if raw:
+        try:
+            item["diff"] = json.loads(raw)
+        except (TypeError, ValueError):
+            item["diff"] = None
+
+    return item
+
+
 def list_runs(limit: int = 15) -> list[dict]:
     with connection() as conn:
         rows = conn.execute(
             "SELECT * FROM security_runs ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
-    return [dict(row) for row in rows]
+    return [_run_dict(row) for row in rows]
 
 
 # ---------------------------------------------------------------- collectors
@@ -1101,7 +1139,7 @@ def overview() -> dict:
         "device_count": devices,
         "untrusted_devices": untrusted,
         "autorun_count": autoruns,
-        "last_scan": dict(last) if last else None,
+        "last_scan": _run_dict(last) if last else None,
         "latest": _latest or _load_snapshot(),
         "platform_supported": IS_WINDOWS,
     }
@@ -1146,7 +1184,63 @@ async def run_quick_scan() -> dict:
         f"{len(changes['new_ports'])} new port(s), {len(changes['new_devices'])} new device(s), "
         f"{len(new_autoruns)} new startup entry(ies)"
     )
-    await asyncio.to_thread(_finish_run, run_id, "ok", summary)
+
+    # Persist a compact, structured diff so the UI and later scans can show
+    # exactly what changed since the previous scan, not just aggregate counts.
+    diff = {
+        "new_ports": list(changes.get("new_ports") or []),
+        "new_devices": [
+            {
+                "mac": item.get("mac"),
+                "ip": item.get("ip"),
+                "hostname": item.get("hostname") or "",
+                "vendor": item.get("vendor") or "",
+                "name": (
+                    item.get("name")
+                    or item.get("hostname")
+                    or item.get("mac")
+                    or item.get("ip")
+                ),
+            }
+            for item in changes.get("new_devices") or []
+        ],
+        "new_autoruns": [
+            {
+                "name": item.get("name"),
+                "location": item.get("location") or "",
+                "fingerprint": item.get("fingerprint"),
+            }
+            for item in new_autoruns
+        ],
+        "returned_devices": [
+            {
+                "mac": item.get("mac"),
+                "ip": item.get("ip"),
+                "name": item.get("name") or item.get("hostname") or item.get("mac"),
+            }
+            for item in returned
+        ],
+        "ip_changes": [
+            {
+                "mac": item.get("mac"),
+                "name": item.get("name") or item.get("hostname") or item.get("mac"),
+                "previous_ip": item.get("previous_ip"),
+                "ip": item.get("ip"),
+            }
+            for item in moved
+        ],
+        "went_offline": list(changes.get("went_offline") or []),
+    }
+    diff["changed"] = bool(
+        diff["new_ports"]
+        or diff["new_devices"]
+        or diff["new_autoruns"]
+        or diff["returned_devices"]
+        or diff["ip_changes"]
+        or diff["went_offline"]
+    )
+
+    await asyncio.to_thread(_finish_run, run_id, "ok", summary, "", diff)
 
     parts = []
 
@@ -1188,7 +1282,7 @@ async def run_quick_scan() -> dict:
             len(new_devices),
         )
 
-    return {"changes": changes, "summary": summary}
+    return {"changes": changes, "diff": diff, "summary": summary}
 
 
 def parse_scan_target(target: str) -> list[ipaddress.IPv4Address]:
