@@ -126,6 +126,16 @@ describe('dashboard module smoke tests', () => {
 
   it('renders the system monitor with a snapshot', async () => {
     installFetch({
+      '/api/monitor/thresholds': {
+        thresholds: {
+          cpu_warn: 85,
+          cpu_crit: 95,
+          memory_warn: 80,
+          memory_crit: 92,
+          disk_warn: 80,
+          disk_crit: 92
+        }
+      },
       '/api/monitor': {
         snapshot: {
           hostname: 'NEXUS-TEST',

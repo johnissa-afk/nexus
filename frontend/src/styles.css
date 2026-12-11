@@ -1728,6 +1728,58 @@ button.nav-item:not(.selected):hover {
   gap: 11px;
 }
 
+.monitor-thresholds {
+  margin: 0;
+}
+
+.threshold-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.threshold-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font: 8.5px monospace;
+  letter-spacing: .5px;
+  color: var(--text-dim);
+}
+
+.threshold-grid input {
+  padding: 7px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: #080d18;
+  color: var(--text);
+  font: 11px monospace;
+}
+
+.threshold-grid input:focus {
+  outline: none;
+  border-color: #28647a;
+}
+
+.threshold-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 11px;
+}
+
+.threshold-actions small {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+@media (max-width: 720px) {
+  .threshold-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .monitor-metric {
   display: flex;
   flex-direction: column;

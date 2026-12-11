@@ -37,6 +37,7 @@ NEXUS is a local-first dashboard with six active modules:
   is in the sidebar.
 - System Monitor: live CPU, per-core load, memory, disks, network throughput, and top
   processes, sampled every 3 seconds. Read-only; telemetry stays in memory on this machine.
+  Warning/critical thresholds are editable in the page and saved locally (env values only seed the first run).
 - Automation: run allowlisted jobs every N minutes, on chosen weekdays at a fixed
   local time, or once at a specific date and time. Actions are system reports,
   AI prompts, security scans, authorized QA scans, local database backups,
@@ -277,6 +278,7 @@ All `/api` routes require a signed-in session unless noted.
 - `POST /api/ai/chat` — send a message; creates a conversation if `conversation_id` is omitted
 - `GET /api/conversations`, `GET /api/conversations/{id}`, `DELETE /api/conversations/{id}`
 - `GET /api/monitor`, `GET /api/monitor/history`
+- `GET /api/monitor/thresholds`, `PUT /api/monitor/thresholds` — read or save warning/critical limits
 
 **Automation**
 - `GET /api/automations` — jobs, engine switch state, run totals, local timezone

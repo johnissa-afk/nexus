@@ -10,9 +10,11 @@ import socket
 import threading
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 
 import psutil
+
+from .db import connection
 
 HISTORY_LENGTH = 60
 
@@ -22,6 +24,132 @@ MEM_WARN = float(os.getenv("MONITOR_MEM_WARN", "80"))
 MEM_CRIT = float(os.getenv("MONITOR_MEM_CRIT", "92"))
 DISK_WARN = float(os.getenv("MONITOR_DISK_WARN", "80"))
 DISK_CRIT = float(os.getenv("MONITOR_DISK_CRIT", "92"))
+
+THRESHOLD_FIELDS = (
+    "cpu_warn", "cpu_crit",
+    "memory_warn", "memory_crit",
+    "disk_warn", "disk_crit",
+)
+
+_DEFAULT_THRESHOLDS = {
+    "cpu_warn": CPU_WARN,
+    "cpu_crit": CPU_CRIT,
+    "memory_warn": MEM_WARN,
+    "memory_crit": MEM_CRIT,
+    "disk_warn": DISK_WARN,
+    "disk_crit": DISK_CRIT,
+}
+
+
+def init_db() -> None:
+    """Create the threshold table, seeding it from the environment once."""
+    with connection() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS monitor_thresholds (
+                id          INTEGER PRIMARY KEY CHECK (id = 1),
+                cpu_warn    REAL NOT NULL,
+                cpu_crit    REAL NOT NULL,
+                memory_warn REAL NOT NULL,
+                memory_crit REAL NOT NULL,
+                disk_warn   REAL NOT NULL,
+                disk_crit   REAL NOT NULL,
+                updated_at  TEXT NOT NULL
+            )
+            """
+        )
+
+        exists = conn.execute(
+            "SELECT 1 FROM monitor_thresholds WHERE id = 1"
+        ).fetchone()
+
+        if not exists:
+            conn.execute(
+                """
+                INSERT INTO monitor_thresholds
+                    (id, cpu_warn, cpu_crit, memory_warn, memory_crit,
+                     disk_warn, disk_crit, updated_at)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _DEFAULT_THRESHOLDS["cpu_warn"],
+                    _DEFAULT_THRESHOLDS["cpu_crit"],
+                    _DEFAULT_THRESHOLDS["memory_warn"],
+                    _DEFAULT_THRESHOLDS["memory_crit"],
+                    _DEFAULT_THRESHOLDS["disk_warn"],
+                    _DEFAULT_THRESHOLDS["disk_crit"],
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                ),
+            )
+
+
+def get_thresholds() -> dict:
+    try:
+        with connection() as conn:
+            row = conn.execute(
+                """
+                SELECT cpu_warn, cpu_crit, memory_warn, memory_crit,
+                       disk_warn, disk_crit
+                  FROM monitor_thresholds
+                 WHERE id = 1
+                """
+            ).fetchone()
+    except Exception:
+        row = None
+
+    if row is None:
+        return dict(_DEFAULT_THRESHOLDS)
+
+    return {name: float(row[name]) for name in THRESHOLD_FIELDS}
+
+
+def _validate_thresholds(values: dict) -> dict:
+    clean = {}
+
+    for name in THRESHOLD_FIELDS:
+        try:
+            value = float(values[name])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a number.") from exc
+
+        if not 1 <= value <= 100:
+            raise ValueError(f"{name} must be between 1 and 100.")
+
+        clean[name] = value
+
+    for prefix, label in (("cpu", "CPU"), ("memory", "Memory"), ("disk", "Disk")):
+        if clean[f"{prefix}_warn"] >= clean[f"{prefix}_crit"]:
+            raise ValueError(
+                f"{label} warning threshold must be lower than its critical threshold."
+            )
+
+    return clean
+
+
+def set_thresholds(changes: dict) -> dict:
+    values = {**get_thresholds(), **{k: v for k, v in changes.items() if k in THRESHOLD_FIELDS}}
+    clean = _validate_thresholds(values)
+
+    with connection() as conn:
+        conn.execute(
+            """
+            UPDATE monitor_thresholds
+               SET cpu_warn = ?, cpu_crit = ?, memory_warn = ?,
+                   memory_crit = ?, disk_warn = ?, disk_crit = ?, updated_at = ?
+             WHERE id = 1
+            """,
+            (
+                clean["cpu_warn"],
+                clean["cpu_crit"],
+                clean["memory_warn"],
+                clean["memory_crit"],
+                clean["disk_warn"],
+                clean["disk_crit"],
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            ),
+        )
+
+    return clean
 
 _history: deque[dict] = deque(maxlen=HISTORY_LENGTH)
 _lock = threading.Lock()
@@ -171,27 +299,28 @@ def _disks() -> list[dict]:
 
 def _alerts(cpu: float, memory, disks: list[dict]) -> list[dict]:
     alerts = []
+    limits = get_thresholds()
 
-    if cpu >= CPU_CRIT:
+    if cpu >= limits["cpu_crit"]:
         alerts.append({
             "level": "critical",
             "title": "CPU critically high",
             "detail": f"{cpu:.0f}% sustained usage.",
         })
-    elif cpu >= CPU_WARN:
+    elif cpu >= limits["cpu_warn"]:
         alerts.append({
             "level": "warning",
             "title": "CPU usage high",
             "detail": f"{cpu:.0f}% usage.",
         })
 
-    if memory.percent >= MEM_CRIT:
+    if memory.percent >= limits["memory_crit"]:
         alerts.append({
             "level": "critical",
             "title": "Memory critically high",
             "detail": f"{memory.percent:.0f}% of RAM in use.",
         })
-    elif memory.percent >= MEM_WARN:
+    elif memory.percent >= limits["memory_warn"]:
         alerts.append({
             "level": "warning",
             "title": "Memory usage high",
@@ -199,14 +328,14 @@ def _alerts(cpu: float, memory, disks: list[dict]) -> list[dict]:
         })
 
     for disk in disks:
-        if disk["percent"] >= DISK_CRIT:
+        if disk["percent"] >= limits["disk_crit"]:
             alerts.append({
                 "level": "critical",
                 "title": f"Disk {disk['device']} almost full",
                 "detail": f"{disk['percent']:.0f}% used, "
                           f"{_mb(disk['free'])} MB free.",
             })
-        elif disk["percent"] >= DISK_WARN:
+        elif disk["percent"] >= limits["disk_warn"]:
             alerts.append({
                 "level": "warning",
                 "title": f"Disk {disk['device']} filling up",

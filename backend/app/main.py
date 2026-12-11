@@ -639,6 +639,7 @@ async def lifespan(_: FastAPI):
     await asyncio.to_thread(qa.init_db)
     await asyncio.to_thread(alerts.init_db)
     await asyncio.to_thread(trends.init_db)
+    await asyncio.to_thread(monitor.init_db)
     await asyncio.to_thread(alerts.ensure_defaults)
     alerts.set_automation_runner(_run_alert_automation)
 
@@ -2225,6 +2226,33 @@ async def monitor_snapshot():
 async def monitor_history():
     samples = await asyncio.to_thread(monitor.history)
     return {"samples": samples}
+
+
+class MonitorThresholds(BaseModel):
+    cpu_warn: float = Field(ge=1, le=100)
+    cpu_crit: float = Field(ge=1, le=100)
+    memory_warn: float = Field(ge=1, le=100)
+    memory_crit: float = Field(ge=1, le=100)
+    disk_warn: float = Field(ge=1, le=100)
+    disk_crit: float = Field(ge=1, le=100)
+
+
+@app.get("/api/monitor/thresholds")
+async def monitor_thresholds():
+    values = await asyncio.to_thread(monitor.get_thresholds)
+    return {"thresholds": values}
+
+
+@app.put("/api/monitor/thresholds")
+async def update_monitor_thresholds(request: MonitorThresholds):
+    try:
+        values = await asyncio.to_thread(
+            monitor.set_thresholds, request.model_dump()
+        )
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+    return {"thresholds": values}
 
 
 @app.get("/api/conversations")

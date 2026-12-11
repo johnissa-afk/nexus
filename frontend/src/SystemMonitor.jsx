@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 
 import { apiFetch } from './api'
+import MonitorThresholds from './MonitorThresholds'
 
 const POLL_MS = 3000
 const MAX_SAMPLES = 60
@@ -180,6 +181,8 @@ export default function SystemMonitor() {
           ))}
         </ul>
       )}
+
+      <MonitorThresholds onSaved={load} />
 
       <div className="monitor-metrics">
         <article className="monitor-metric">
