@@ -3,7 +3,7 @@ import {
   ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip,
   CartesianGrid, Legend
 } from 'recharts'
-import { Activity, RefreshCw } from 'lucide-react'
+import { Activity, Download, RefreshCw } from 'lucide-react'
 
 import { apiFetch } from './api'
 
@@ -102,6 +102,18 @@ export default function Trends() {
           <button type="button" className="ghost-btn" onClick={() => load()} disabled={loading}>
             <RefreshCw size={12} /> {loading ? 'LOADING' : 'REFRESH'}
           </button>
+          <a
+            className="ghost-btn"
+            href={`/api/trends/export.csv?days=${days}`}
+          >
+            <Download size={12} /> CSV
+          </a>
+          <a
+            className="ghost-btn"
+            href={`/api/trends/export.json?days=${days}`}
+          >
+            <Download size={12} /> JSON
+          </a>
         </div>
       </div>
 

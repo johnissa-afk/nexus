@@ -1760,6 +1760,36 @@ async def trend_capture():
     return await _capture_trend()
 
 
+@app.get("/api/trends/export.csv")
+async def trend_export_csv(days: int = 30):
+    payload = await asyncio.to_thread(trends.history, days)
+    body = trends.to_csv(payload)
+    return Response(
+        body,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="nexus-trends-{payload["days"]}d.csv"'
+            )
+        },
+    )
+
+
+@app.get("/api/trends/export.json")
+async def trend_export_json(days: int = 30):
+    payload = await asyncio.to_thread(trends.history, days)
+    body = trends.to_json(payload)
+    return Response(
+        body,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="nexus-trends-{payload["days"]}d.json"'
+            )
+        },
+    )
+
+
 # ---------------------------------------------------------- JARVIS actions
 
 

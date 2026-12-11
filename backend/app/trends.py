@@ -5,6 +5,9 @@ sample with the closest sample at or before seven days ago, so “what changed
 since last week” survives restarts and does not depend on browser state.
 """
 
+import csv
+import io
+import json
 from datetime import datetime, timedelta, timezone
 
 from .db import connection
@@ -143,3 +146,22 @@ def history(days: int = 30) -> dict:
             baseline and baseline["captured_at"] <= week_cutoff
         ),
     }
+
+
+def to_csv(payload: dict) -> str:
+    """One row per sample, with blank cells where a metric was unavailable."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(("captured_at", *FIELDS))
+
+    for point in payload.get("points", []):
+        writer.writerow(
+            [point.get("captured_at", "")]
+            + ["" if point.get(field) is None else point.get(field) for field in FIELDS]
+        )
+
+    return buffer.getvalue()
+
+
+def to_json(payload: dict) -> str:
+    return json.dumps(payload, indent=2) + "\n"

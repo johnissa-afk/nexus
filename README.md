@@ -107,7 +107,8 @@ NEXUS is a local-first dashboard with six active modules:
   devices, QA scores, and portfolio equity every few minutes (180-day
   retention). The Trends page charts the series and compares the newest sample
   with the closest sample at or before seven days ago, so "what changed since
-  last week" survives restarts. Points can also be captured on demand.
+  last week" survives restarts. Points can also be captured on demand, and the
+  full series exports as CSV (one row per sample) or JSON for the selected range.
 - JARVIS actions: the assistant can trigger allowlisted work, not only answer
   questions. Available actions are already-authorized automation jobs, a
   read-only security scan, an authorized passive QA scan, a local backup,
@@ -337,8 +338,9 @@ All `/api` routes require a signed-in session unless noted.
 - `PATCH /api/alerts/rules/{id}` — edit, enable, or disable a rule
 - `DELETE /api/alerts/rules/{id}` — remove a rule
 - `GET /api/alerts/events?limit=40` — recent delivered or suppressed alerts
-- `GET /api/trends?days=30` — series, latest point, seven-day baseline, and deltas
-- `POST /api/trends/capture` — record a sample immediately
+- `GET /api/trends?days=30` - series, latest point, seven-day baseline, and deltas
+- `GET /api/trends/export.csv|.json?days=30` - download the series for offline analysis
+- `POST /api/trends/capture` - record a sample immediately
 
 **JARVIS actions**
 - `GET /api/jarvis/actions` — allowlisted actions and authorized automation jobs
