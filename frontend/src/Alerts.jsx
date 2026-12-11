@@ -30,6 +30,115 @@ const EMPTY = {
   enabled: true
 }
 
+// Presets only fill in the form. Nothing is created until the user reviews and
+// presses ADD RULE, so a template can never start alerting on its own.
+const PRESETS = [
+  {
+    key: 'high-cpu',
+    name: 'High CPU (5 min)',
+    patch: {
+      name: 'High CPU for 5 minutes',
+      metric: 'cpu_percent',
+      operator: '>',
+      threshold: 90,
+      duration_minutes: 5,
+      cooldown_minutes: 30,
+      action: 'notify'
+    }
+  },
+  {
+    key: 'memory-pressure',
+    name: 'Memory pressure',
+    patch: {
+      name: 'Memory above 90% for 10 minutes',
+      metric: 'memory_percent',
+      operator: '>',
+      threshold: 90,
+      duration_minutes: 10,
+      cooldown_minutes: 60,
+      action: 'notify'
+    }
+  },
+  {
+    key: 'disk-full',
+    name: 'Disk almost full',
+    patch: {
+      name: 'Disk above 90%',
+      metric: 'disk_percent',
+      operator: '>',
+      threshold: 90,
+      duration_minutes: 0,
+      cooldown_minutes: 720,
+      action: 'notify'
+    }
+  },
+  {
+    key: 'new-device',
+    name: 'New LAN device',
+    patch: {
+      name: 'New device joined the network',
+      metric: 'new_lan_device',
+      operator: 'event',
+      threshold: 0,
+      duration_minutes: 0,
+      cooldown_minutes: 60,
+      action: 'notify'
+    }
+  },
+  {
+    key: 'high-findings',
+    name: 'High-risk findings',
+    patch: {
+      name: 'New high-severity security finding',
+      metric: 'high_findings',
+      operator: '>',
+      threshold: 0,
+      duration_minutes: 0,
+      cooldown_minutes: 720,
+      action: 'notify'
+    }
+  },
+  {
+    key: 'qa-drop',
+    name: 'QA score drop',
+    patch: {
+      name: 'QA score dropped by 10',
+      metric: 'qa_delta',
+      operator: '<',
+      threshold: -10,
+      duration_minutes: 0,
+      cooldown_minutes: 1440,
+      action: 'notify'
+    }
+  },
+  {
+    key: 'stop-loss',
+    name: 'Stop-loss hit',
+    patch: {
+      name: 'Stop-loss hit',
+      metric: 'stop_loss_hit',
+      operator: 'event',
+      threshold: 0,
+      duration_minutes: 0,
+      cooldown_minutes: 0,
+      action: 'notify'
+    }
+  },
+  {
+    key: 'day-loss',
+    name: 'Day loss guard',
+    patch: {
+      name: 'Day P/L below -5%',
+      metric: 'day_pnl_pct',
+      operator: '<',
+      threshold: -5,
+      duration_minutes: 0,
+      cooldown_minutes: 240,
+      action: 'notify'
+    }
+  }
+]
+
 function condition(rule) {
   if (rule.event) return 'fires when the event occurs'
   return `${rule.operator} ${rule.threshold}${rule.unit || ''} for ${Math.round(rule.duration_seconds / 60)} min`
@@ -75,6 +184,11 @@ export default function Alerts() {
 
   function update(key, value) {
     setForm(current => ({ ...current, [key]: value }))
+  }
+
+  function applyPreset(preset) {
+    setError(null)
+    setForm(current => ({ ...current, ...preset.patch, automation_id: '' }))
   }
 
   async function createRule(event) {
@@ -190,6 +304,23 @@ export default function Alerts() {
           </div>
         ))}
       </div>
+
+      <div className="alert-presets">
+        <span className="eyebrow">PRESETS</span>
+        {PRESETS.map(preset => (
+          <button
+            key={preset.key}
+            type="button"
+            className="alert-preset"
+            onClick={() => applyPreset(preset)}
+          >
+            {preset.name}
+          </button>
+        ))}
+      </div>
+      <p className="muted">
+        A preset only fills in the form below. Review it, then press ADD RULE.
+      </p>
 
       <form className="alert-form" onSubmit={createRule}>
         <input

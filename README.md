@@ -100,6 +100,9 @@ NEXUS is a local-first dashboard with six active modules:
   device or a stop-loss hit) fire immediately. Each rule either sends a desktop
   notification or runs one already-authorized automation. Default rules are
   seeded once and can be edited, disabled, or deleted in the Alert Rules panel.
+  One-click presets (CPU, memory, disk, new device, high-risk findings, QA drop,
+  stop-loss, day loss) prefill the rule form for review; nothing is created until
+  you add the rule.
 - Trend history: a background sampler records security findings, untrusted
   devices, QA scores, and portfolio equity every few minutes (180-day
   retention). The Trends page charts the series and compares the newest sample

@@ -3891,6 +3891,30 @@ a.ghost-btn {
   gap: 14px;
 }
 
+.alert-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.alert-preset {
+  padding: 5px 9px;
+  border: 1px dashed var(--border-soft);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font: 9px monospace;
+  letter-spacing: .4px;
+  cursor: pointer;
+}
+
+.alert-preset:hover {
+  border-color: #28647a;
+  color: var(--cyan);
+  background: rgba(96, 215, 236, .07);
+}
+
 .alert-rule-list,
 .alert-events {
   display: flex;
