@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS notification_log (
     module     TEXT NOT NULL DEFAULT 'system',
     level      TEXT NOT NULL DEFAULT 'info',
     delivered  INTEGER NOT NULL DEFAULT 0,
+    channels   TEXT NOT NULL DEFAULT '',
     reason     TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
@@ -109,6 +110,17 @@ def init_db() -> None:
                     f"ALTER TABLE notification_settings "
                     f"ADD COLUMN {name} TEXT NOT NULL DEFAULT ''"
                 )
+
+        log_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(notification_log)")
+        }
+
+        if "channels" not in log_columns:
+            conn.execute(
+                "ALTER TABLE notification_log "
+                "ADD COLUMN channels TEXT NOT NULL DEFAULT ''"
+            )
 
 
 def _now() -> str:
@@ -267,18 +279,18 @@ def in_quiet_hours(config: dict, now: datetime | None = None) -> bool:
 
 
 def _log(title: str, body: str, module: str, delivered: bool,
-         reason: str, level: str = "info") -> None:
+         reason: str, level: str = "info", channels: str = "") -> None:
     try:
         with connection() as conn:
             conn.execute(
                 """
                 INSERT INTO notification_log
-                    (title, body, module, level, delivered, reason, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (title, body, module, level, delivered, channels, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     title, body, module, level,
-                    1 if delivered else 0, reason, _now(),
+                    1 if delivered else 0, channels, reason, _now(),
                 ),
             )
             conn.execute(
@@ -450,8 +462,22 @@ def notify(title: str, message: str, module: str = "system",
             attempted = True
             telegram_ok = _send_telegram(token, chat_id, title, message)
 
-    if desktop_ok or telegram_ok:
-        _log(title, message, module, True, "delivered", level)
+    delivered_channels = [
+        name
+        for name, ok in (("desktop", desktop_ok), ("telegram", telegram_ok))
+        if ok
+    ]
+
+    if delivered_channels:
+        _log(
+            title,
+            message,
+            module,
+            True,
+            "delivered",
+            level,
+            "+".join(delivered_channels),
+        )
         return True
 
     _log(

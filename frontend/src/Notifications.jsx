@@ -354,6 +354,11 @@ export default function NotificationCenter() {
                       {REASONS[item.reason] || item.reason}
                     </small>
                   )}
+                  {item.delivered && item.channels && (
+                    <small className="notify-reason">
+                      via {item.channels.split('+').join(' + ')}
+                    </small>
+                  )}
                 </li>
               ))}
             </ul>

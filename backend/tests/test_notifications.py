@@ -201,6 +201,7 @@ def test_telegram_delivers_when_desktop_is_unavailable(monkeypatch):
     assert notifications.notify("Telegram", "delivered", "system") is True
     assert len(sent) == 1
     assert notifications.history()[0]["reason"] == "delivered"
+    assert notifications.history()[0]["channels"] == "telegram"
 
 
 def test_telegram_test_channel_skips_desktop(monkeypatch):
