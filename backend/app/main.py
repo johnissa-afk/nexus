@@ -2793,13 +2793,21 @@ async def qa_ai_summary(scan_id: str, request: QASummaryBody):
 
 
 @app.get("/api/qa/scans/{scan_id}/report.{fmt}")
-async def qa_report(scan_id: str, fmt: Literal["html", "md"]):
+async def qa_report(scan_id: str, fmt: Literal["html", "md", "pdf"]):
     scan = await asyncio.to_thread(qa.get_scan, scan_id)
 
     if scan is None or not scan["report"]:
         raise HTTPException(status_code=404, detail="Finished scan not found.")
 
-    body = qa.to_html(scan) if fmt == "html" else qa.to_markdown(scan)
-    media = "text/html; charset=utf-8" if fmt == "html" else "text/markdown; charset=utf-8"
+    if fmt == "pdf":
+        body = await asyncio.to_thread(qa.to_pdf, scan)
+        media = "application/pdf"
+    elif fmt == "html":
+        body = qa.to_html(scan)
+        media = "text/html; charset=utf-8"
+    else:
+        body = qa.to_markdown(scan)
+        media = "text/markdown; charset=utf-8"
+
     return Response(body, media_type=media,
                     headers={"Content-Disposition": f'attachment; filename="qa-report-{scan_id}.{fmt}"'})

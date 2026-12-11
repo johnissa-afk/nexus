@@ -214,6 +214,7 @@ export default function QAScanner() {
                 <h3>{report.url}</h3>
               </div>
               <div className="tr-actions">
+                <a className="ghost-btn" href={`/api/qa/scans/${scan.id}/report.pdf`}><Download size={12} /> PDF</a>
                 <a className="ghost-btn" href={`/api/qa/scans/${scan.id}/report.html`}><Download size={12} /> HTML</a>
                 <a className="ghost-btn" href={`/api/qa/scans/${scan.id}/report.md`}><Download size={12} /> MARKDOWN</a>
               </div>

@@ -1095,3 +1095,136 @@ def to_html(scan: dict) -> str:
             f"<h1>Website QA report</h1><p>{esc(r['url'])}<br><span class=m>Scan {esc(r['scan_id'])} · {esc(r['started_at'])} · "
             f"{len(r['pages'])} pages · {r['requests']} requests</span></p><p class=s>{r['score']}/100 · grade {r['grade']}</p>"
             f"<table>{rows}</table>{summary}{comparison}<h2>Findings</h2>{items}<h2>Notes</h2><ul>{notes}</ul>")
+
+
+def to_pdf(scan: dict) -> bytes:
+    """Render the same client-facing report as a self-contained PDF."""
+    from io import BytesIO
+
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (
+        ListFlowable, ListItem, Paragraph, SimpleDocTemplate, Spacer, Table,
+        TableStyle,
+    )
+
+    r, esc = scan["report"], htmllib.escape
+    sev_colors = {
+        "high": "#c0392b", "medium": "#d68910", "low": "#2471a3", "info": "#7f8c8d",
+    }
+
+    def text(value) -> str:
+        return esc(str(value)).replace("\n", "<br/>")
+
+    styles = getSampleStyleSheet()
+    title = ParagraphStyle(
+        "NexusTitle", parent=styles["Title"], fontSize=19, spaceAfter=4
+    )
+    meta = ParagraphStyle(
+        "NexusMeta", parent=styles["BodyText"], fontSize=8.5,
+        textColor=colors.HexColor("#66707a"), spaceAfter=6,
+    )
+    score = ParagraphStyle(
+        "NexusScore", parent=styles["BodyText"], fontSize=28,
+        leading=32, spaceBefore=4, spaceAfter=10,
+    )
+    heading = ParagraphStyle(
+        "NexusH2", parent=styles["Heading2"], fontSize=13,
+        spaceBefore=12, spaceAfter=5,
+    )
+    sub = ParagraphStyle(
+        "NexusH3", parent=styles["Heading3"], fontSize=10.5,
+        spaceBefore=7, spaceAfter=2,
+    )
+    body = ParagraphStyle(
+        "NexusBody", parent=styles["BodyText"], fontSize=9.5, leading=13
+    )
+    small = ParagraphStyle(
+        "NexusSmall", parent=styles["BodyText"], fontSize=8.5,
+        leading=11, textColor=colors.HexColor("#55606a"),
+    )
+
+    story = [
+        Paragraph("Website QA report", title),
+        Paragraph(f"{text(r['url'])}<br/>Scan {text(r['scan_id'])} · "
+                  f"{text(r['started_at'])} · {len(r['pages'])} pages · "
+                  f"{r['requests']} requests", meta),
+        Paragraph(f"<b>{r['score']}/100</b> · grade {text(r['grade'])}", score),
+    ]
+
+    rows = [["Category", "Score"]]
+    rows += [[c.title(), str(s)] for c, s in r["scores"].items()]
+    table = Table(rows, colWidths=[70 * mm, 30 * mm], hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef2f6")),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#c7d0d9")),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("ALIGN", (1, 1), (1, -1), "RIGHT"),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]))
+    story += [table]
+
+    if scan.get("ai_summary"):
+        story += [Paragraph("Summary", heading), Paragraph(text(scan["ai_summary"]), body)]
+
+    comparison = r.get("comparison")
+
+    if comparison:
+        story += [
+            Paragraph(f"Compared with the scan on {text(comparison['previous_started_at'])}", heading),
+            Paragraph(
+                f"Score change {comparison['delta']:+d}. "
+                f"New: {text(', '.join(comparison['new']) or 'none')}. "
+                f"Fixed: {text(', '.join(comparison['fixed']) or 'none')}.",
+                body,
+            ),
+        ]
+
+    story += [Paragraph("Findings", heading)]
+
+    if not r["findings"]:
+        story += [Paragraph("No findings. Nice.", body)]
+
+    for f in r["findings"]:
+        colour = sev_colors.get(f["severity"], sev_colors["info"])
+        story.append(Paragraph(
+            f'<font color="{colour}">{text(f["severity"].upper())}</font> {text(f["title"])}',
+            sub,
+        ))
+        story.append(Paragraph(
+            f"{text(f['category'].title())} · {f['count']} item(s)", small
+        ))
+        story.append(Paragraph(f"<b>Fix:</b> {text(f['fix'])}", body))
+
+        if f["details"]:
+            story.append(Paragraph("Details: " + text("; ".join(f["details"])), small))
+
+        if f["pages"]:
+            story.append(Paragraph("Pages: " + text(", ".join(f["pages"][:5])), small))
+
+        story.append(Spacer(1, 2 * mm))
+
+    story += [Paragraph("Notes", heading)]
+    story.append(ListFlowable(
+        [ListItem(Paragraph(text(n), small)) for n in r["notes"]],
+        bulletType="bullet",
+        leftIndent=10,
+    ))
+
+    buffer = BytesIO()
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=18 * mm,
+        rightMargin=18 * mm,
+        topMargin=16 * mm,
+        bottomMargin=16 * mm,
+        title=f"QA report {r['url']}",
+        author="NEXUS",
+    )
+    document.build(story)
+    return buffer.getvalue()
