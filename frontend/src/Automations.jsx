@@ -133,6 +133,20 @@ function formatWhen(value) {
   })
 }
 
+function runDuration(run) {
+  const start = parseDate(run.started_at)
+  const end = parseDate(run.finished_at)
+
+  if (!start || !end) return ''
+
+  const ms = end.getTime() - start.getTime()
+
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  if (ms < 1000) return `${ms} ms`
+
+  return `${(ms / 1000).toFixed(1)} s`
+}
+
 function formatRelative(value) {
   const date = parseDate(value)
 
@@ -476,6 +490,30 @@ export default function Automations() {
 
     if (next) {
       await loadRuns(id)
+    }
+  }
+
+  const retryRun = async (automation, run) => {
+    setActionError(null)
+    setBusyFor(`retry-${run.id}`, true)
+
+    try {
+      const response = await apiFetch(
+        `/api/automations/${automation.id}/runs/${run.id}/retry`,
+        { method: 'POST' }
+      )
+      const payload = await response.json()
+
+      if (!response.ok) {
+        throw new Error(payload.detail || 'The run could not be retried.')
+      }
+
+      await load({ quiet: true })
+      await loadRuns(automation.id)
+    } catch (err) {
+      setActionError(err.message)
+    } finally {
+      setBusyFor(`retry-${run.id}`, false)
     }
   }
 
@@ -1366,7 +1404,19 @@ export default function Automations() {
                           </span>
                           <span className="muted">
                             {run.trigger} · {formatWhen(run.started_at)}
+                            {runDuration(run) ? ` · ${runDuration(run)}` : ''}
                           </span>
+                          {(run.status === 'error' || run.status === 'skipped') && (
+                            <button
+                              type="button"
+                              className="run-retry"
+                              disabled={busy[`retry-${run.id}`]}
+                              onClick={() => retryRun(automation, run)}
+                            >
+                              <RefreshCw size={11} />
+                              {busy[`retry-${run.id}`] ? 'RETRYING...' : 'RETRY'}
+                            </button>
+                          )}
                         </div>
                         {(run.output || run.error) && (
                           <pre className={run.error ? 'red' : undefined}>

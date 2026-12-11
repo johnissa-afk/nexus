@@ -313,3 +313,50 @@ def test_chain_rejects_loops():
 def test_chain_rejects_missing_target():
     with pytest.raises(ValueError):
         _make_job("Orphan", then="does-not-exist")
+
+
+def test_retry_reruns_a_failed_job(monkeypatch):
+    job = _make_backup_job()
+    failed = automations.start_run(job["id"], "manual")
+    automations.finish_run(failed, "error", None, "boom")
+
+    monkeypatch.setattr(main, "AUTOMATIONS_ENABLED", True)
+
+    async def fake_action(_job):
+        return "recovered"
+
+    monkeypatch.setattr(main, "_run_action", fake_action)
+
+    result = asyncio.run(main.retry_automation_run(job["id"], failed))
+
+    assert result["run"]["trigger"] == "retry"
+    assert result["run"]["status"] == "success"
+    assert result["run"]["output"] == "recovered"
+    assert result["run"]["id"] != failed
+
+
+def test_retry_rejects_a_successful_run(monkeypatch):
+    job = _make_backup_job()
+    done = automations.start_run(job["id"], "manual")
+    automations.finish_run(done, "success", "fine", None)
+
+    monkeypatch.setattr(main, "AUTOMATIONS_ENABLED", True)
+
+    with pytest.raises(main.HTTPException) as error:
+        asyncio.run(main.retry_automation_run(job["id"], done))
+
+    assert error.value.status_code == 400
+
+
+def test_retry_rejects_a_run_from_another_job(monkeypatch):
+    first = _make_backup_job()
+    second = _make_backup_job()
+    failed = automations.start_run(first["id"], "manual")
+    automations.finish_run(failed, "error", None, "boom")
+
+    monkeypatch.setattr(main, "AUTOMATIONS_ENABLED", True)
+
+    with pytest.raises(main.HTTPException) as error:
+        asyncio.run(main.retry_automation_run(second["id"], failed))
+
+    assert error.value.status_code == 404

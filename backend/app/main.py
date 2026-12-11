@@ -345,6 +345,23 @@ async def _run_action(job: dict) -> str:
     raise ValueError(f"Action '{job['action']}' is not permitted.")
 
 
+async def _run_authorized_job(job: dict, trigger: str) -> dict | None:
+    """Run a job once with the shared in-flight guard."""
+    automation_id = job["id"]
+
+    if automation_id in _running_jobs:
+        raise HTTPException(409, "Automation is already running.")
+
+    _running_jobs.add(automation_id)
+
+    try:
+        return await _execute_job(job, trigger)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    finally:
+        _running_jobs.discard(automation_id)
+
+
 async def _execute_job(job: dict, trigger: str, chain: tuple[str, ...] = ()) -> dict | None:
     run_id = await asyncio.to_thread(
         automations.start_run, job["id"], trigger
@@ -2518,6 +2535,36 @@ async def run_automation(automation_id: str):
         raise HTTPException(409, str(error)) from error
     finally:
         _running_jobs.discard(automation_id)
+
+    return {"run": run}
+
+
+@app.post("/api/automations/{automation_id}/runs/{run_id}/retry")
+async def retry_automation_run(automation_id: str, run_id: int):
+    if not AUTOMATIONS_ENABLED:
+        raise HTTPException(
+            403, "Automation engine is disabled in the backend settings."
+        )
+
+    job = await asyncio.to_thread(
+        automations.get_automation, automation_id
+    )
+
+    if job is None:
+        raise HTTPException(404, "Automation not found.")
+
+    if not job["authorized"]:
+        raise HTTPException(403, "Automation is not authorized.")
+
+    previous = await asyncio.to_thread(automations.get_run, run_id)
+
+    if previous is None or previous["automation_id"] != automation_id:
+        raise HTTPException(404, "Run not found.")
+
+    if previous["status"] not in ("error", "skipped"):
+        raise HTTPException(400, "Only failed or skipped runs can be retried.")
+
+    run = await _run_authorized_job(job, "retry")
 
     return {"run": run}
 

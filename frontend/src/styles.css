@@ -2504,6 +2504,34 @@ button.nav-item:not(.selected):hover {
   gap: 4px;
 }
 
+.run-row-head .muted {
+  flex: 1;
+}
+
+.run-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid #7a4a28;
+  border-radius: 4px;
+  background: transparent;
+  color: #e0a060;
+  font: 8.5px monospace;
+  letter-spacing: .5px;
+  cursor: pointer;
+}
+
+.run-retry:hover:not(:disabled) {
+  border-color: #a86030;
+  background: rgba(224, 160, 96, .08);
+}
+
+.run-retry:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
 .run-row pre {
   margin: 6px 0 0;
   max-height: 130px;

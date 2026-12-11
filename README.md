@@ -47,7 +47,9 @@ NEXUS is a local-first dashboard with six active modules:
   with self-links and loops rejected. Ready-made templates (daily backup, weekly
   verify, daily security scan, reports) prefill the form but still require review
   and authorization before saving. A run missed by more than 15 minutes is skipped and logged
-  instead of running late (a missed one-off is paused). If the backend stops while
+  instead of running late (a missed one-off is paused). Run history shows each
+  attempt, its duration, and output or error, and failed or skipped runs can be
+  retried explicitly. If the backend stops while
   a run is executing, startup marks it as interrupted rather than rerunning it;
   review the run history and start it again explicitly. A database-level claim
   prevents the same job from running twice, even across worker processes.
@@ -281,7 +283,8 @@ All `/api` routes require a signed-in session unless noted.
 - `POST /api/automations` — create a job (interval, weekly time, or one-off `run_at`)
 - `PATCH /api/automations/{id}` — rename, reschedule, authorize, enable, or pause
 - `DELETE /api/automations/{id}` — remove a job and its run history
-- `POST /api/automations/{id}/run` — run an authorized job immediately
+- `POST /api/automations/{id}/run` - run an authorized job immediately
+- `POST /api/automations/{id}/runs/{run_id}/retry` - re-run a failed or skipped run
 - `GET /api/automations/{id}/runs` — recent runs, including output or error
 
 **Cybersecurity**
