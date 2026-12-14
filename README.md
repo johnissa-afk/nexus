@@ -130,6 +130,12 @@ NEXUS is a local-first dashboard with six active modules:
   Settings persist in SQLite; `NOTIFICATIONS_ENABLED`,
   `TRADING_NOTIFICATIONS`, and the `TELEGRAM_*` values only seed the defaults
   on first run. Suppression never stops the underlying action.
+- Settings portability: download notification preferences, monitor thresholds,
+  alert rules, and automation definitions as one JSON file, then import it on
+  another PC. Telegram credentials are omitted from exports unless explicitly
+  requested, and are applied on import only with a second opt-in. Imports merge
+  alert rules by name, never edit an existing automation, and add automations as
+  unauthorized drafts so a file cannot arm a job by itself.
 - Daily briefing: an Overview card with open security findings, the next
   scheduled job, portfolio equity/day P&L and positions, and the latest QA score.
   Each tile opens its module; the card refreshes every minute and on demand.
@@ -359,6 +365,11 @@ All `/api` routes require a signed-in session unless noted.
 - `POST /api/notifications/test` - force a test to `desktop` or `telegram`
   (ignores switches and quiet hours)
 - `DELETE /api/notifications` - clear the history (settings are kept)
+
+**Settings portability**
+- `GET /api/settings/export?include_secrets=false` - JSON for notifications,
+  thresholds, alert rules, and automation definitions (credentials opt-in)
+- `POST /api/settings/import` - merge a settings file; requires `confirm: "IMPORT"`
 
 ## Environment (`backend/.env`)
 

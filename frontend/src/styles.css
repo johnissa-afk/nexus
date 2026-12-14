@@ -518,8 +518,121 @@ button, input, select {
   font-size: 10px;
 }
 
-/* --------------------------------------------------------- backup panel */
+/* --------------------------------------------------- settings transfer */
 
+.settings-transfer .tr-note {
+  margin-bottom: 12px;
+}
+
+.settings-transfer-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.settings-block {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  padding: 13px 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  background: rgba(8, 13, 24, .5);
+}
+
+.settings-block .authorize {
+  width: 100%;
+}
+
+.settings-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px dashed #2b3c52;
+  border-radius: 7px;
+  background: #080d18;
+  color: var(--text-dim);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.settings-file:hover {
+  border-color: #28647a;
+}
+
+.settings-file input {
+  max-width: 100%;
+  color: var(--text-dim);
+  font-size: 9.5px;
+}
+
+.settings-file span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-summary {
+  color: #8da1b8;
+  font-size: 9.5px;
+}
+
+.settings-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  font: 8.5px monospace;
+  letter-spacing: .5px;
+  color: var(--text-dim);
+}
+
+.settings-confirm input {
+  padding: 7px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: #080d18;
+  color: var(--text);
+  font: 11px system-ui;
+  letter-spacing: .08em;
+}
+
+.settings-confirm input:focus {
+  outline: none;
+  border-color: #28647a;
+}
+
+.settings-result {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.settings-warnings {
+  max-height: 160px;
+  margin: 8px 0 0;
+  padding-left: 16px;
+  overflow: auto;
+  color: #b9874f;
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
+.settings-warnings li {
+  margin-bottom: 3px;
+}
+
+@media (max-width: 900px) {
+  .settings-transfer-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* --------------------------------------------------------- backup panel */
 .backup-panel {
   display: flex;
   flex-wrap: wrap;

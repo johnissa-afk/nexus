@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import json
 import logging
 import os
 import sqlite3
@@ -27,7 +28,7 @@ from starlette.background import BackgroundTask
 
 from . import (
     alerts, auth, automations, db, jarvis_actions, marketdata, monitor,
-    notifications, oui, providers, qa, security, trading, trends,
+    notifications, oui, providers, qa, security, settings, trading, trends,
 )
 
 logger = logging.getLogger("nexus")
@@ -1301,6 +1302,12 @@ class NotificationTestBody(BaseModel):
     channel: Literal["desktop", "telegram"] = "desktop"
 
 
+class SettingsImportBody(BaseModel):
+    settings: dict
+    include_secrets: bool = False
+    confirm: str = Field(default="", max_length=40)
+
+
 class BackupVerifyBody(BaseModel):
     filename: str | None = Field(default=None, max_length=200)
 
@@ -1705,6 +1712,39 @@ async def notification_test(request: NotificationTestBody):
 async def notification_clear():
     cleared = await asyncio.to_thread(notifications.clear_history)
     return {"cleared": cleared}
+
+
+# ------------------------------------------------------ settings portability
+
+
+@app.get("/api/settings/export")
+async def settings_export(include_secrets: bool = False):
+    data = await asyncio.to_thread(settings.export_settings, include_secrets)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return JSONResponse(
+        data,
+        headers={
+            "Content-Disposition": f'attachment; filename="nexus-settings-{stamp}.json"'
+        },
+    )
+
+
+@app.post("/api/settings/import")
+async def settings_import(request: SettingsImportBody):
+    if request.confirm.strip().upper() != "IMPORT":
+        raise HTTPException(400, 'Type "IMPORT" to confirm.')
+
+    if len(json.dumps(request.settings)) > 2_000_000:
+        raise HTTPException(400, "That settings file is too large.")
+
+    try:
+        result = await asyncio.to_thread(
+            settings.import_settings, request.settings, request.include_secrets
+        )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+    return result
 
 
 # ---------------------------------------------------------- alerts + trends

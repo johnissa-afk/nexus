@@ -12,6 +12,7 @@ import DailyBriefing from './DailyBriefing'
 import CommandPalette from './CommandPalette'
 import AccountPanel from './AccountPanel'
 import Alerts from './Alerts'
+import SettingsTransfer from './SettingsTransfer'
 import JarvisActions, { confirmAndExecute } from './JarvisActions'
 import Login from './Login'
 import { apiFetch, setUnauthorizedHandler } from './api'
@@ -930,6 +931,8 @@ export default function App() {
               )}
             </div>
           </section>
+
+          <SettingsTransfer />
 
           <Alerts />
 
