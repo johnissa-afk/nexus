@@ -46,17 +46,28 @@ try {
 
     Push-Location $frontend
     try {
-        if (-not (Test-Path (Join-Path $frontend "node_modules"))) {
-            npm ci
-            if ($LASTEXITCODE -ne 0) { throw "npm ci failed." }
-        }
+        # npm writes progress/notices to stderr. With ErrorActionPreference=Stop
+        # PowerShell turns that into a terminating error even when npm succeeds,
+        # so relax it here and rely on exit codes instead.
+        $npmErrorMode = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $env:NPM_CONFIG_UPDATE_NOTIFIER = "false"
 
-        if (Test-Path (Join-Path $frontend "dist")) {
-            Remove-Item (Join-Path $frontend "dist") -Recurse -Force
-        }
+        try {
+            if (-not (Test-Path (Join-Path $frontend "node_modules"))) {
+                npm ci
+                if ($LASTEXITCODE -ne 0) { throw "npm ci failed." }
+            }
 
-        npm run build
-        if ($LASTEXITCODE -ne 0) { throw "npm run build failed." }
+            if (Test-Path (Join-Path $frontend "dist")) {
+                Remove-Item (Join-Path $frontend "dist") -Recurse -Force
+            }
+
+            npm run build
+            if ($LASTEXITCODE -ne 0) { throw "npm run build failed." }
+        } finally {
+            $ErrorActionPreference = $npmErrorMode
+        }
     } finally {
         Pop-Location
     }
