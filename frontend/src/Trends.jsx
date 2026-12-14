@@ -85,6 +85,12 @@ export default function Trends() {
     point => point.security_open != null || point.security_high != null
   )
 
+  // Older samples have NULL security columns; plotting them would stretch the
+  // x-axis across days of blanks and squeeze the real series into the edge.
+  const securityPoints = points.filter(
+    point => point.security_open != null || point.security_high != null
+  )
+
   async function capture() {
     await apiFetch('/api/trends/capture', { method: 'POST' })
     await load(days)
@@ -110,6 +116,9 @@ export default function Trends() {
           ))}
           <button type="button" className="ghost-btn" onClick={() => load()} disabled={loading}>
             <RefreshCw size={12} /> {loading ? 'LOADING' : 'REFRESH'}
+          </button>
+          <button type="button" className="ghost-btn" onClick={capture}>
+            <Activity size={12} /> CAPTURE
           </button>
           <a
             className="ghost-btn"
@@ -178,7 +187,7 @@ export default function Trends() {
             </div>
             {hasSecurity ? (
               <ResponsiveContainer width="100%" height={240}>
-                <LineChart data={points}>
+                <LineChart data={securityPoints}>
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" />
                   <XAxis dataKey="day" stroke="#64748b" tick={{ fontSize: 11 }} />
                   <YAxis allowDecimals={false} stroke="#64748b" tick={{ fontSize: 11 }} />
