@@ -1272,6 +1272,8 @@ class FindingUpdate(BaseModel):
 class DeviceUpdate(BaseModel):
     trusted: bool | None = None
     label: str | None = Field(default=None, max_length=60)
+    note: str | None = Field(default=None, max_length=500)
+    tags: list[str] | None = Field(default=None, max_length=8)
 
 
 class BackupRestore(BaseModel):
@@ -2699,7 +2701,14 @@ async def security_devices():
 
 @app.patch("/api/security/devices/{mac}")
 async def security_device_update(mac: str, request: DeviceUpdate):
-    device = await asyncio.to_thread(security.update_device, mac, request.trusted, request.label)
+    device = await asyncio.to_thread(
+        security.update_device,
+        mac,
+        request.trusted,
+        request.label,
+        request.note,
+        request.tags,
+    )
 
     if device is None:
         raise HTTPException(status_code=404, detail="Device not found.")

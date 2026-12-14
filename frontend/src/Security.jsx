@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { Fragment, useCallback, useEffect, useState } from 'react'
 import {
-  CircleCheck, Eye, EyeOff, Network, Radar, RefreshCw,
+  CircleCheck, Eye, EyeOff, Network, Pencil, Radar, RefreshCw,
   ShieldAlert, ShieldCheck, TriangleAlert
 } from 'lucide-react'
 
@@ -39,6 +39,9 @@ export default function Security() {
   const [portScan, setPortScan] = useState(null)
   const [portScanning, setPortScanning] = useState(false)
   const [portError, setPortError] = useState(null)
+  const [editingDevice, setEditingDevice] = useState(null)
+  const [deviceDraft, setDeviceDraft] = useState({ note: '', tags: '' })
+  const [deviceError, setDeviceError] = useState(null)
 
   const load = useCallback(async () => {
     try {
@@ -115,14 +118,16 @@ export default function Security() {
 
   async function updateDevice(mac, changes) {
     try {
-      await api(`/api/security/devices/${encodeURIComponent(mac)}`, {
+      const updated = await api(`/api/security/devices/${encodeURIComponent(mac)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(changes)
       })
       await load()
+      return updated
     } catch (err) {
       setError(err.message)
+      return null
     }
   }
 
@@ -131,6 +136,40 @@ export default function Security() {
     const label = window.prompt('Name for this device:', current)
 
     if (label !== null) updateDevice(device.mac, { label })
+  }
+
+  function startDeviceEdit(device) {
+    setDeviceError(null)
+    setEditingDevice(device.mac)
+    setDeviceDraft({
+      note: device.note || '',
+      tags: (device.tags || []).join(', ')
+    })
+  }
+
+  function cancelDeviceEdit() {
+    setEditingDevice(null)
+    setDeviceDraft({ note: '', tags: '' })
+    setDeviceError(null)
+  }
+
+  async function saveDeviceEdit(event, device) {
+    event.preventDefault()
+
+    const updated = await updateDevice(device.mac, {
+      note: deviceDraft.note.trim(),
+      tags: deviceDraft.tags
+        .split(',')
+        .map(tag => tag.trim())
+        .filter(Boolean)
+    })
+
+    if (updated) {
+      setEditingDevice(null)
+      setDeviceDraft({ note: '', tags: '' })
+    } else {
+      setDeviceError('Could not save this device. Check the backend log.')
+    }
   }
 
   const counts = overview?.open_counts ?? { high: 0, medium: 0, low: 0, info: 0 }
@@ -385,36 +424,113 @@ export default function Security() {
                 <span>STATUS</span>
               </div>
               {devices.map(device => (
-                <div className="sec-grid sec-devices proc-row" key={device.mac}>
-                  <b>{device.ip}</b>
-                  <span className="device-id" title={device.mac}>
-                    <button
-                      type="button"
-                      className="link-btn device-name"
-                      onClick={() => renameDevice(device)}
+                <Fragment key={device.mac}>
+                  <div className="sec-grid sec-devices proc-row">
+                    <b>{device.ip}</b>
+                    <span className="device-id" title={device.mac}>
+                      <button
+                        type="button"
+                        className="link-btn device-name"
+                        onClick={() => renameDevice(device)}
+                      >
+                        {device.label || device.hostname || 'Unknown device'}
+                      </button>
+                      <small className="device-meta">
+                        {device.vendor || 'Vendor not in IEEE registry'} · {device.mac}
+                        {!device.present && <span className="offline-tag">OFFLINE</span>}
+                      </small>
+                      {device.tags?.length > 0 && (
+                        <span className="device-tags">
+                          {device.tags.map(tag => (
+                            <span className="device-tag" key={tag}>{tag}</span>
+                          ))}
+                        </span>
+                      )}
+                      {device.note && (
+                        <small className="device-note-text">{device.note}</small>
+                      )}
+                    </span>
+                    <span className="device-actions">
+                      <button
+                        type="button"
+                        className={`ghost-btn ${device.trusted ? '' : 'danger'}`}
+                        onClick={() => updateDevice(device.mac, { trusted: !device.trusted })}
+                      >
+                        {device.trusted ? 'TRUSTED' : 'UNTRUSTED'}
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        onClick={() =>
+                          editingDevice === device.mac
+                            ? cancelDeviceEdit()
+                            : startDeviceEdit(device)}
+                      >
+                        <Pencil size={11} />
+                        {editingDevice === device.mac ? 'CLOSE' : 'NOTE'}
+                      </button>
+                    </span>
+                  </div>
+
+                  {editingDevice === device.mac && (
+                    <form
+                      className="device-editor"
+                      onSubmit={event => saveDeviceEdit(event, device)}
                     >
-                      {device.label || device.hostname || 'Unknown device'}
-                    </button>
-                    <small className="device-meta">
-                      {device.vendor || 'Vendor not in IEEE registry'} · {device.mac}
-                      {!device.present && <span className="offline-tag">OFFLINE</span>}
-                    </small>
-                  </span>
-                  <button
-                    type="button"
-                    className={`ghost-btn ${device.trusted ? '' : 'danger'}`}
-                    onClick={() => updateDevice(device.mac, { trusted: !device.trusted })}
-                  >
-                    {device.trusted ? 'TRUSTED' : 'UNTRUSTED'}
-                  </button>
-                </div>
+                      <label htmlFor={`device-note-${device.mac}`}>
+                        NOTE
+                        <textarea
+                          id={`device-note-${device.mac}`}
+                          rows={2}
+                          maxLength={500}
+                          value={deviceDraft.note}
+                          placeholder="What is this device, and where is it?"
+                          onChange={event =>
+                            setDeviceDraft(current => ({
+                              ...current,
+                              note: event.target.value
+                            }))}
+                        />
+                      </label>
+                      <label htmlFor={`device-tags-${device.mac}`}>
+                        TAGS
+                        <input
+                          id={`device-tags-${device.mac}`}
+                          type="text"
+                          maxLength={200}
+                          value={deviceDraft.tags}
+                          placeholder="work, office, trusted"
+                          onChange={event =>
+                            setDeviceDraft(current => ({
+                              ...current,
+                              tags: event.target.value
+                            }))}
+                        />
+                      </label>
+                      <div className="device-editor-actions">
+                        <button type="submit" className="primary-btn">
+                          SAVE DEVICE
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          onClick={cancelDeviceEdit}
+                        >
+                          CANCEL
+                        </button>
+                        {deviceError && <small className="red">{deviceError}</small>}
+                      </div>
+                    </form>
+                  )}
+                </Fragment>
               ))}
             </div>
           )}
 
           <p className="device-note muted">
             Names come from reverse DNS and NetBIOS; vendors from the public IEEE
-            registry. Click a name to label the device yourself.
+            registry. Click a name to relabel a device, or NOTE to add a description
+            and tags. Notes and tags survive rescans and restarts.
           </p>
         </article>
       </div>

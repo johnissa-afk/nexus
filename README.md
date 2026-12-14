@@ -60,7 +60,9 @@ NEXUS is a local-first dashboard with six active modules:
   fixed PowerShell queries), and an authorized port scan limited to private ranges
   (max /24, fixed port list, hostnames rejected). Devices show reverse-DNS/NetBIOS
   names and the vendor behind their MAC, using a local copy of the public IEEE OUI
-  registry (`backend/data/oui.csv`, refreshed monthly). Findings auto-resolve when the
+  registry (`backend/data/oui.csv`, refreshed monthly). Each device can carry a
+  free-text note and lowercase tags (e.g. `work`, `office`, `guest`), both editable
+  from the device row and preserved across rescans and restarts. Findings auto-resolve when the
   condition clears, and the latest snapshot survives restarts. Every scan also audits
   Windows startup entries (`Win32_StartupCommand`); new entries are flagged, and ones
   launching from temp, download, or public folders are raised to medium. Devices track
@@ -299,7 +301,7 @@ All `/api` routes require a signed-in session unless noted.
 - `POST /api/security/portscan` — authorized private-range port scan
 - `GET /api/security/findings?status=open|dismissed|resolved`
 - `PATCH /api/security/findings/{id}` — dismiss or reopen
-- `GET /api/security/devices`, `PATCH /api/security/devices/{mac}` — trust or label
+- `GET /api/security/devices`, `PATCH /api/security/devices/{mac}` - trust, label, note, or tag a device
 - `GET /api/security/runs` — scan audit log
 
 **AI QA Scanner**

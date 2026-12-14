@@ -108,6 +108,8 @@ CREATE TABLE IF NOT EXISTS security_devices (
     vendor     TEXT NOT NULL DEFAULT '',
     trusted    INTEGER NOT NULL DEFAULT 0,
     present    INTEGER NOT NULL DEFAULT 1,
+    note       TEXT NOT NULL DEFAULT '',
+    tags       TEXT NOT NULL DEFAULT '',
     first_seen TEXT NOT NULL,
     last_seen  TEXT NOT NULL
 );
@@ -157,7 +159,7 @@ def init_db() -> None:
             for row in conn.execute("PRAGMA table_info(security_devices)")
         }
 
-        for name in ("hostname", "vendor"):
+        for name in ("hostname", "vendor", "note", "tags"):
             if name not in columns:
                 conn.execute(
                     f"ALTER TABLE security_devices ADD COLUMN {name} TEXT NOT NULL DEFAULT ''"
@@ -1066,18 +1068,52 @@ def update_finding(finding_id: int, status: str) -> dict | None:
     return dict(row)
 
 
+MAX_DEVICE_TAGS = 8
+
+
+def _normalize_tags(value) -> str | None:
+    """Store tags as a lowercase, deduplicated comma list."""
+    if value is None:
+        return None
+
+    raw = value.split(",") if isinstance(value, str) else list(value)
+    tags = []
+
+    for item in raw:
+        tag = " ".join(str(item).strip().lower().split())[:24]
+
+        if tag and tag not in tags:
+            tags.append(tag)
+
+        if len(tags) >= MAX_DEVICE_TAGS:
+            break
+
+    return ",".join(tags)
+
+
+def _as_device(row) -> dict:
+    item = dict(row)
+    item["trusted"] = bool(item["trusted"])
+    item["present"] = bool(item["present"])
+    item["tags"] = [tag for tag in (item.get("tags") or "").split(",") if tag]
+    return item
+
+
 def list_devices() -> list[dict]:
     with connection() as conn:
         rows = conn.execute(
             "SELECT * FROM security_devices ORDER BY trusted ASC, last_seen DESC"
         ).fetchall()
-    return [
-        dict(row) | {"trusted": bool(row["trusted"]), "present": bool(row["present"])}
-        for row in rows
-    ]
+    return [_as_device(row) for row in rows]
 
 
-def update_device(mac: str, trusted: bool | None, label: str | None) -> dict | None:
+def update_device(
+    mac: str,
+    trusted: bool | None,
+    label: str | None,
+    note: str | None = None,
+    tags=None,
+) -> dict | None:
     mac = mac.lower()
 
     with connection() as conn:
@@ -1107,12 +1143,23 @@ def update_device(mac: str, trusted: bool | None, label: str | None) -> dict | N
                 (label.strip(), mac),
             )
 
+        if note is not None:
+            conn.execute(
+                "UPDATE security_devices SET note = ? WHERE mac = ?",
+                (note.strip()[:500], mac),
+            )
+
+        normalized_tags = _normalize_tags(tags)
+
+        if normalized_tags is not None:
+            conn.execute(
+                "UPDATE security_devices SET tags = ? WHERE mac = ?",
+                (normalized_tags, mac),
+            )
+
         row = conn.execute("SELECT * FROM security_devices WHERE mac = ?", (mac,)).fetchone()
 
-    return dict(row) | {
-        "trusted": bool(row["trusted"]),
-        "present": bool(row["present"]),
-    }
+    return _as_device(row)
 
 
 def overview() -> dict:
