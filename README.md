@@ -72,8 +72,10 @@ NEXUS is a local-first dashboard with six active modules:
 - AI QA Scanner: passive GET/HEAD checks for sites you own or may test. Security
   headers, TLS, links, SEO, accessibility, and performance hints. It never submits
   forms, logs in, runs JavaScript, or sends exploit payloads. Each report is
-  self-contained, with PDF/HTML/Markdown export, history comparison, and an optional AI
-  summary.
+  self-contained, with PDF/HTML/Markdown export, an optional AI summary, and a
+  side-by-side comparison against an earlier scan: new and fixed findings are
+  listed with severity and category, the baseline can be any completed scan of
+  the same start URL, and the baseline report can be reopened in one click.
 - Trading Intelligence: local simulator, Alpaca paper, and opt-in Alpaca live.
   Backtests, charts, risk limits, stops on every entry, kill switch, and an optional
   SMA auto-trader. The mode always resets to the simulator and auto-trading to OFF
@@ -309,6 +311,7 @@ All `/api` routes require a signed-in session unless noted.
 - `GET /api/qa/scans`, `GET /api/qa/scans/{id}`
 - `POST /api/qa/scans/{id}/cancel`, `DELETE /api/qa/scans/{id}`
 - `POST /api/qa/scans/{id}/ai-summary` — optional summary of finding titles
+- `GET /api/qa/scans/{id}/comparison?previous={id}` — new/fixed findings vs an earlier scan
 - `GET /api/qa/scans/{id}/report.html|.md|.pdf` - export a client-ready report
 
 **Trading**

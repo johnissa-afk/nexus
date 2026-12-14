@@ -3058,6 +3058,113 @@ a.ghost-btn {
   gap: 10px;
 }
 
+/* ------------------------------------------------------ QA comparison */
+
+.qa-compare-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin: 2px 0 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: rgba(8, 13, 24, .65);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.qa-compare-scores {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+}
+
+.qa-compare-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.qa-compare-col {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: rgba(8, 13, 24, .5);
+}
+
+.qa-compare-col.red {
+  border-color: rgba(215, 80, 80, .35);
+}
+
+.qa-compare-col.green {
+  border-color: rgba(80, 200, 140, .3);
+}
+
+.qa-compare-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font: 8.5px monospace;
+  letter-spacing: .07em;
+  color: var(--text-dim);
+}
+
+.qa-compare-col.red .qa-compare-col-head b {
+  color: #e0736b;
+}
+
+.qa-compare-col.green .qa-compare-col-head b {
+  color: #5ccf98;
+}
+
+.qa-compare-items {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.qa-compare-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.qa-compare-item > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.qa-compare-item b {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.qa-compare-item small,
+.qa-compare-empty {
+  font-size: 9px;
+  color: #6f839b;
+}
+
+@media (max-width: 720px) {
+  .qa-compare-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ------------------------------------------------------ command palette */
 
 .palette-backdrop {

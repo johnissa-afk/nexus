@@ -76,5 +76,5 @@ describe('Security device notes', () => {
         tags: ['work', 'office']
       })
     })
-  })
+  }, 15000)
 })

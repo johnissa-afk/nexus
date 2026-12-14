@@ -3,6 +3,7 @@ import {
   Bot, CircleCheck, Download, ScanSearch, Square, Trash2, TriangleAlert
 } from 'lucide-react'
 
+import QAComparison from './QAComparison'
 import { apiFetch } from './api'
 
 const SEVERITY_CLASS = { high: 'red', medium: 'amber', low: 'cyan', info: 'muted' }
@@ -39,6 +40,9 @@ export default function QAScanner() {
   const [provider, setProvider] = useState('ollama')
   const [summaryNotice, setSummaryNotice] = useState(null)
   const [summarizing, setSummarizing] = useState(false)
+  const [baseline, setBaseline] = useState('')
+  const [comparison, setComparison] = useState(null)
+  const [comparing, setComparing] = useState(false)
   const timer = useRef(null)
 
   const loadHistory = useCallback(async () => {
@@ -70,6 +74,34 @@ export default function QAScanner() {
     loadHistory()
     return () => clearTimeout(timer.current)
   }, [loadHistory])
+
+  useEffect(() => {
+    setBaseline('')
+    setComparison(scan?.report?.comparison ?? null)
+  }, [scan?.id])
+
+  async function changeBaseline(value) {
+    setBaseline(value)
+    setError(null)
+
+    if (!value) {
+      setComparison(scan?.report?.comparison ?? null)
+      return
+    }
+
+    setComparing(true)
+
+    try {
+      const result = await api(
+        `/api/qa/scans/${scan.id}/comparison?previous=${encodeURIComponent(value)}`
+      )
+      setComparison(result.comparison)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setComparing(false)
+    }
+  }
 
   async function start(event) {
     event.preventDefault()
@@ -196,7 +228,7 @@ export default function QAScanner() {
             <article className="monitor-metric">
               <span>OVERALL SCORE</span>
               <strong className={scoreClass(report.score)}>{report.score}</strong>
-              <small>Grade {report.grade}{report.comparison ? ` · ${report.comparison.delta >= 0 ? '+' : ''}${report.comparison.delta} vs previous` : ''}</small>
+              <small>Grade {report.grade}{comparison ? ` · ${comparison.delta >= 0 ? '+' : ''}${comparison.delta} vs baseline` : ''}</small>
             </article>
             {Object.entries(report.scores).map(([name, value]) => (
               <article className="monitor-metric" key={name}>
@@ -206,6 +238,16 @@ export default function QAScanner() {
               </article>
             ))}
           </div>
+
+          <QAComparison
+            scan={scan}
+            comparison={comparison}
+            baseline={baseline}
+            history={history}
+            onBaselineChange={changeBaseline}
+            onOpenScan={id => { setOpen(null); poll(id) }}
+            busy={comparing}
+          />
 
           <article className="panel">
             <div className="panel-head">
@@ -223,17 +265,6 @@ export default function QAScanner() {
               Scan {report.scan_id} · {when(report.started_at)} · {report.pages.length} pages · {report.requests} requests · {report.duration_s}s ·
               {' '}{report.counts.high} high · {report.counts.medium} medium · {report.counts.low} low
             </p>
-
-            {report.comparison && (
-              <div className="sec-rows">
-                <div className="sec-row">
-                  <span>Compared with the scan on {when(report.comparison.previous_started_at)} (score {report.comparison.previous_score})</span>
-                  <b className={report.comparison.delta >= 0 ? 'green' : 'red'}>{report.comparison.delta >= 0 ? '+' : ''}{report.comparison.delta}</b>
-                </div>
-                {report.comparison.new.length > 0 && <div className="sec-row"><span>New: {report.comparison.new.join(', ')}</span></div>}
-                {report.comparison.fixed.length > 0 && <div className="sec-row"><span className="green">Fixed: {report.comparison.fixed.join(', ')}</span></div>}
-              </div>
-            )}
 
             <div className="panel-head" style={{ marginTop: 12 }}>
               <div><span className="eyebrow"><Bot size={11} /> AI SUMMARY</span></div>

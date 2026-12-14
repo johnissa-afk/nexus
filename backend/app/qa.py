@@ -879,6 +879,42 @@ def _finish(scan_id, start_url, final_url, started, started_at, issues, pages, f
     }
 
 
+def _finding_ref(finding: dict) -> dict:
+    return {
+        "id": finding["id"],
+        "title": finding.get("title") or finding["id"],
+        "severity": finding.get("severity", "info"),
+        "category": finding.get("category", "other"),
+        "count": int(finding.get("count") or 0),
+    }
+
+
+def _comparison_items(findings: list[dict], ids: set[str]) -> list[dict]:
+    order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+    items = [_finding_ref(f) for f in findings if f["id"] in ids]
+    return sorted(items, key=lambda item: (order.get(item["severity"], 9), item["title"].lower()))
+
+
+def _comparison_payload(current: dict, previous: dict, previous_id: str) -> dict:
+    before = {f["id"]: f for f in previous.get("findings") or []}
+    now = {f["id"]: f for f in current.get("findings") or []}
+    new_ids = set(now) - set(before)
+    fixed_ids = set(before) - set(now)
+    return {
+        "previous_scan_id": previous_id,
+        "previous_started_at": previous.get("started_at"),
+        "previous_score": previous.get("score"),
+        "current_score": current.get("score"),
+        "delta": current["score"] - previous["score"],
+        "previous_counts": previous.get("counts") or {},
+        "current_counts": current.get("counts") or {},
+        "new_ids": sorted(new_ids),
+        "fixed_ids": sorted(fixed_ids),
+        "new": _comparison_items(list(now.values()), new_ids),
+        "fixed": _comparison_items(list(before.values()), fixed_ids),
+    }
+
+
 def _comparison(report: dict) -> dict | None:
     with connection() as conn:
         row = conn.execute(
@@ -888,12 +924,63 @@ def _comparison(report: dict) -> dict | None:
     if not row or not row["report"]:
         return None
 
-    previous = json.loads(row["report"])
-    before = {f["id"] for f in previous["findings"]}
-    now = {f["id"] for f in report["findings"]}
-    return {"previous_scan_id": row["id"], "previous_started_at": previous["started_at"], "previous_score": previous["score"],
-            "delta": report["score"] - previous["score"],
-            "new": sorted(now - before), "fixed": sorted(before - now)}
+    return _comparison_payload(report, json.loads(row["report"]), row["id"])
+
+
+def compare_scans(scan_id: str, previous_id: str | None = None) -> dict | None:
+    """Finding-level diff between two completed scans of the same start URL."""
+    with connection() as conn:
+        row = conn.execute(
+            "SELECT id, url, status, report FROM qa_scans WHERE id = ?", (scan_id,)
+        ).fetchone()
+
+        if row is None:
+            raise ScanError("Scan not found.")
+
+        if row["status"] != "done" or not row["report"]:
+            raise ScanError("Only completed scans can be compared.")
+
+        current = json.loads(row["report"])
+
+        if previous_id:
+            previous_row = conn.execute(
+                "SELECT id, status, report FROM qa_scans WHERE id = ?", (previous_id,)
+            ).fetchone()
+        else:
+            previous_row = conn.execute(
+                "SELECT id, status, report FROM qa_scans WHERE url = ? AND status = 'done' "
+                "AND id != ? AND started_at < ? ORDER BY started_at DESC LIMIT 1",
+                (current["url"], row["id"], current.get("started_at") or ""),
+            ).fetchone()
+
+    if previous_row is None:
+        return None
+
+    if previous_row["status"] != "done" or not previous_row["report"]:
+        raise ScanError("That scan did not complete, so there is nothing to compare.")
+
+    if previous_row["id"] == row["id"]:
+        raise ScanError("Choose a different scan to compare.")
+
+    previous = json.loads(previous_row["report"])
+
+    if previous.get("url") != current.get("url"):
+        raise ScanError("Comparisons only work between scans of the same site.")
+
+    return _comparison_payload(current, previous, previous_row["id"])
+
+
+def _comparison_titles(items) -> list[str]:
+    """Accept both detailed items and legacy list-of-ID comparisons in stored reports."""
+    titles = []
+
+    for item in items or []:
+        if isinstance(item, str):
+            titles.append(item)
+        else:
+            titles.append(str(item.get("title") or item.get("id") or ""))
+
+    return titles
 
 
 async def _run(scan_id: str, url: str, max_pages: int, check_external: bool) -> None:
@@ -1050,8 +1137,10 @@ def to_markdown(scan: dict) -> str:
 
     if r.get("comparison"):
         c = r["comparison"]
+        new_titles = _comparison_titles(c.get("new"))
+        fixed_titles = _comparison_titles(c.get("fixed"))
         out += ["", f"## Compared with the scan on {c['previous_started_at']}", "",
-                f"Score change: {c['delta']:+d}. New issues: {', '.join(c['new']) or 'none'}. Fixed: {', '.join(c['fixed']) or 'none'}."]
+                f"Score change: {c['delta']:+d}. New issues: {', '.join(new_titles) or 'none'}. Fixed: {', '.join(fixed_titles) or 'none'}."]
 
     out += ["", "## Findings", ""]
 
@@ -1085,7 +1174,8 @@ def to_html(scan: dict) -> str:
     if r.get("comparison"):
         c = r["comparison"]
         comparison = (f"<h2>Compared with the scan on {esc(c['previous_started_at'])}</h2><p>Score change {c['delta']:+d}. "
-                      f"New: {esc(', '.join(c['new']) or 'none')}. Fixed: {esc(', '.join(c['fixed']) or 'none')}.</p>")
+                      f"New: {esc(', '.join(_comparison_titles(c.get('new'))) or 'none')}. "
+                      f"Fixed: {esc(', '.join(_comparison_titles(c.get('fixed'))) or 'none')}.</p>")
 
     notes = "".join(f"<li>{esc(n)}</li>" for n in r["notes"])
     return (f"<!doctype html><meta charset=utf-8><title>QA report {esc(r['url'])}</title><style>body{{font:15px/1.5 system-ui;max-width:860px;"
@@ -1174,12 +1264,14 @@ def to_pdf(scan: dict) -> bytes:
     comparison = r.get("comparison")
 
     if comparison:
+        new_titles = _comparison_titles(comparison.get("new"))
+        fixed_titles = _comparison_titles(comparison.get("fixed"))
         story += [
             Paragraph(f"Compared with the scan on {text(comparison['previous_started_at'])}", heading),
             Paragraph(
                 f"Score change {comparison['delta']:+d}. "
-                f"New: {text(', '.join(comparison['new']) or 'none')}. "
-                f"Fixed: {text(', '.join(comparison['fixed']) or 'none')}.",
+                f"New: {text(', '.join(new_titles) or 'none')}. "
+                f"Fixed: {text(', '.join(fixed_titles) or 'none')}.",
                 body,
             ),
         ]

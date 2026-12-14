@@ -2923,6 +2923,16 @@ async def qa_cancel(scan_id: str):
     return {"cancelled": qa.cancel_scan(scan_id)}
 
 
+@app.get("/api/qa/scans/{scan_id}/comparison")
+async def qa_comparison(scan_id: str, previous: str | None = None):
+    try:
+        comparison = await asyncio.to_thread(qa.compare_scans, scan_id, previous)
+    except qa.ScanError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    return {"comparison": comparison}
+
+
 @app.delete("/api/qa/scans/{scan_id}")
 async def qa_delete(scan_id: str):
     if not await asyncio.to_thread(qa.delete_scan, scan_id):
