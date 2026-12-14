@@ -1075,9 +1075,25 @@ def get_scan(scan_id: str) -> dict | None:
     if not row:
         return None
 
+    report = json.loads(row["report"]) if row["report"] else None
+
+    # Reports stored before finding-level comparisons only kept IDs. Rebuild
+    # those once from the saved baseline so the UI can show titles and severity.
+    if report and report.get("comparison"):
+        legacy = report["comparison"].get("new") or report["comparison"].get("fixed") or []
+
+        if legacy and isinstance(legacy[0], str):
+            try:
+                refreshed = compare_scans(scan_id)
+            except ScanError:
+                refreshed = None
+
+            if refreshed:
+                report["comparison"] = refreshed
+
     return {"id": row["id"], "url": row["url"], "status": row["status"], "score": row["score"], "error": row["error"],
             "started_at": row["started_at"], "finished_at": row["finished_at"], "ai_summary": row["ai_summary"],
-            "progress": _progress.get(scan_id), "report": json.loads(row["report"]) if row["report"] else None}
+            "progress": _progress.get(scan_id), "report": report}
 
 
 def list_scans(limit: int = 25) -> list[dict]:

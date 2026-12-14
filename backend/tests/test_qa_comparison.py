@@ -142,6 +142,36 @@ def test_unknown_scan_is_rejected():
         qa.compare_scans("nope")
 
 
+def test_get_scan_upgrades_legacy_id_only_comparison():
+    _insert(
+        "old1", "2026-12-01T10:00:00+00:00", 70,
+        [_finding("perf_gzip", "HTML is not compressed", "low", "performance")],
+    )
+    report = _insert(
+        "new1", "2026-12-08T10:00:00+00:00", 85,
+        [_finding("sec_hsts", "HSTS header missing", "high", "security")],
+    )
+    report["comparison"] = {
+        "previous_scan_id": "old1",
+        "previous_started_at": "2026-12-01T10:00:00+00:00",
+        "previous_score": 70,
+        "delta": 15,
+        "new": ["sec_hsts"],
+        "fixed": ["perf_gzip"],
+    }
+
+    with connection() as conn:
+        conn.execute(
+            "UPDATE qa_scans SET report = ? WHERE id = ?",
+            (json.dumps(report), "new1"),
+        )
+
+    scan = qa.get_scan("new1")
+
+    assert scan["report"]["comparison"]["new"][0]["title"] == "HSTS header missing"
+    assert scan["report"]["comparison"]["fixed"][0]["title"] == "HTML is not compressed"
+
+
 def test_legacy_id_lists_still_render_in_exports():
     report = _report(
         "new1", "2026-12-08T10:00:00+00:00", 85,
