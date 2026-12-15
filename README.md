@@ -514,7 +514,9 @@ NEXUS/
   variables. Live requires `TRADING_LIVE_ENABLED=true`, a typed confirmation to switch
   mode, and a typed `LIVE` on every manual order. Every entry needs a stop; risk limits
   are capped in code; the kill switch blocks new risk. Never put exchange secrets in
-  frontend code, and never use withdrawal-enabled keys.
+  frontend code, and never use withdrawal-enabled keys. The Trade and Risk tabs show a
+  pre-flight guardrail panel that names exactly what is blocking new orders, live mode,
+  or the auto-trader, alongside the daily order count.
 - Conversations, scan history, automation runs, and the trading ledger are stored in
   plain text in `backend/data/nexus.db` on this machine. Delete that file while the
   backend is stopped to reset local state. Backup copies contain exactly the same

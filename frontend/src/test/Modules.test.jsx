@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import Automations from '../Automations'
@@ -76,6 +76,63 @@ describe('dashboard module smoke tests', () => {
 
     expect(await screen.findByRole('heading', { name: 'Trading' })).toBeInTheDocument()
     expect(await screen.findByText('SIMULATOR')).toBeInTheDocument()
+  })
+
+  it('explains why orders and live trading are blocked', async () => {
+    installFetch({
+      '/api/trading/status': {
+        mode: 'sim',
+        market_open: false,
+        kill: { engaged: true, reason: 'Daily loss limit reached' },
+        account: { equity: 10000, cash: 10000, day_pnl: 0 },
+        limits: { daily_loss_pct: 2, max_orders_per_day: 20 },
+        positions: [],
+        auto: { enabled: false },
+        guards: {
+          live: {
+            ready: false,
+            active: false,
+            confirmation: 'ENABLE LIVE TRADING',
+            checks: [
+              {
+                key: 'flag',
+                label: 'TRADING_LIVE_ENABLED=true in backend/.env',
+                ok: false,
+                detail: 'Set TRADING_LIVE_ENABLED=true and restart the backend.'
+              },
+              {
+                key: 'keys',
+                label: 'Alpaca live API keys configured',
+                ok: false,
+                detail: 'Set ALPACA_LIVE_KEY_ID and ALPACA_LIVE_SECRET in backend/.env.'
+              }
+            ]
+          },
+          orders: {
+            allowed: false,
+            blockers: ['Kill switch is engaged (Daily loss limit reached).'],
+            orders_today: 3,
+            max_orders_per_day: 20,
+            confirmation: null
+          },
+          auto: {
+            enabled: false,
+            allowed: false,
+            blockers: ['Release the kill switch first.'],
+            confirmation: null
+          }
+        }
+      },
+      '/api/trading/watchlist': { quotes: [] }
+    })
+
+    render(<Trading />)
+    fireEvent.click(await screen.findByRole('button', { name: 'TRADE' }))
+
+    expect(await screen.findByRole('heading', { name: 'Trading guardrails' })).toBeInTheDocument()
+    expect(screen.getByText(/Kill switch is engaged/)).toBeInTheDocument()
+    expect(screen.getByText(/TRADING_LIVE_ENABLED=true/)).toBeInTheDocument()
+    expect(screen.getByText('3 / 20')).toBeInTheDocument()
   })
 
   it('renders Automations with the engine state', async () => {

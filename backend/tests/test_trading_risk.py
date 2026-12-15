@@ -9,20 +9,25 @@ from app import marketdata, trading
 
 class FakeBroker:
     name = "sim"
+    live = False
 
-    def __init__(self, equity=10_000.0, positions=None, blocked=False):
+    def __init__(self, equity=10_000.0, positions=None, blocked=False,
+                 last_equity=None, buying_power=None, shorting_enabled=True):
         self._equity = equity
         self._positions = positions or []
         self._blocked = blocked
+        self._last_equity = equity if last_equity is None else last_equity
+        self._buying_power = equity if buying_power is None else buying_power
+        self._shorting_enabled = shorting_enabled
 
     async def account(self):
         return {
             "equity": self._equity,
             "cash": self._equity,
-            "buying_power": self._equity,
-            "last_equity": self._equity,
+            "buying_power": self._buying_power,
+            "last_equity": self._last_equity,
             "blocked": self._blocked,
-            "shorting_enabled": True,
+            "shorting_enabled": self._shorting_enabled,
             "options_level": 1,
         }
 
@@ -34,10 +39,14 @@ class FakeBroker:
 
 
 @pytest.fixture(autouse=True)
-def trading_db():
+def trading_db(monkeypatch):
+    monkeypatch.delenv("TRADING_LIVE_ENABLED", raising=False)
+    monkeypatch.delenv("ALPACA_LIVE_KEY_ID", raising=False)
+    monkeypatch.delenv("ALPACA_LIVE_SECRET", raising=False)
     trading.init_db()
     trading.release_kill()
     yield
+    trading.disable_auto("test cleanup")
     trading.release_kill()
 
 
@@ -246,3 +255,275 @@ def test_refresh_ledger_alerts_once_on_terminal_status(monkeypatch):
     # A second poll sees the same terminal status and must stay quiet.
     asyncio.run(trading.refresh_ledger())
     assert len(alerts) == 1
+
+
+# ------------------------------------------------------- safety guard tests
+
+
+class FakeLiveBroker(FakeBroker):
+    name = "alpaca_live"
+    live = True
+    configured = True
+
+
+def position(symbol="AAPL", qty=10, value=1_000.0):
+    return {"symbol": symbol, "qty": qty, "market_value": value, "asset": "stock"}
+
+
+def test_live_mode_requires_flag_keys_and_phrase(monkeypatch):
+    with pytest.raises(ValueError, match="TRADING_LIVE_ENABLED"):
+        trading.set_mode("alpaca_live", "ENABLE LIVE TRADING")
+
+    monkeypatch.setenv("TRADING_LIVE_ENABLED", "true")
+
+    with pytest.raises(ValueError, match="ALPACA_LIVE"):
+        trading.set_mode("alpaca_live", "ENABLE LIVE TRADING")
+
+    monkeypatch.setenv("ALPACA_LIVE_KEY_ID", "key")
+    monkeypatch.setenv("ALPACA_LIVE_SECRET", "secret")
+
+    with pytest.raises(ValueError, match="ENABLE LIVE TRADING"):
+        trading.set_mode("alpaca_live", "yes")
+
+    assert trading.set_mode("alpaca_live", "ENABLE LIVE TRADING") == "alpaca_live"
+    assert not trading.auto_state()["enabled"]
+
+
+def test_live_order_requires_typed_confirmation(monkeypatch):
+    monkeypatch.setenv("TRADING_LIVE_ENABLED", "true")
+    monkeypatch.setitem(trading._BROKERS, "alpaca_live", FakeLiveBroker())
+    monkeypatch.setattr(trading, "_mode", "alpaca_live")
+    monkeypatch.setattr(trading, "_alert", lambda *args: None)
+
+    with pytest.raises(trading.OrderRejected) as blocked:
+        asyncio.run(trading.submit_order(stock_order(), "manual", ""))
+
+    assert any('"LIVE"' in reason for reason in blocked.value.reasons)
+    assert trading.list_orders(1)[0]["status"] == "rejected"
+
+
+def test_live_order_blocked_when_live_flag_is_off(monkeypatch):
+    monkeypatch.setitem(trading._BROKERS, "alpaca_live", FakeLiveBroker())
+    monkeypatch.setattr(trading, "_mode", "alpaca_live")
+    monkeypatch.setattr(trading, "_alert", lambda *args: None)
+
+    with pytest.raises(trading.OrderRejected) as blocked:
+        asyncio.run(trading.submit_order(stock_order(), "manual", "LIVE"))
+
+    assert any("not enabled" in reason for reason in blocked.value.reasons)
+    assert trading.list_orders(1)[0]["status"] == "rejected"
+
+
+def test_auto_order_requires_enabled_auto_trading(monkeypatch):
+    monkeypatch.setattr(trading, "_alert", lambda *args: None)
+
+    with pytest.raises(trading.OrderRejected) as blocked:
+        asyncio.run(trading.submit_order(stock_order(), "auto"))
+
+    assert any("Auto-trading is not enabled" in reason for reason in blocked.value.reasons)
+
+
+def test_daily_loss_engages_kill_and_blocks_new_entries(monkeypatch):
+    async def fake_quote(symbol):
+        return quote()
+
+    monkeypatch.setattr(marketdata, "get_quote", fake_quote)
+
+    verdict = asyncio.run(
+        trading.evaluate(stock_order(), FakeBroker(equity=9_000, last_equity=10_000))
+    )
+
+    assert not verdict["ok"]
+    assert any("Daily loss" in reason for reason in verdict["reasons"])
+    assert trading.get_kill()["engaged"]
+
+
+def test_kill_switch_still_allows_closing(monkeypatch):
+    async def fake_quote(symbol):
+        return quote()
+
+    monkeypatch.setattr(marketdata, "get_quote", fake_quote)
+    trading.engage_kill("test")
+
+    verdict = asyncio.run(trading.evaluate(
+        stock_order(intent="close", side="sell", qty=10),
+        FakeBroker(positions=[position()]),
+    ))
+
+    assert verdict["ok"], verdict["reasons"]
+
+
+def test_stale_quote_blocks_entries(monkeypatch):
+    class OpenBroker(FakeBroker):
+        async def clock(self):
+            return True
+
+    async def fake_quote(symbol):
+        return quote(age=trading.STALE_QUOTE_SECONDS + 1)
+
+    monkeypatch.setattr(marketdata, "get_quote", fake_quote)
+
+    verdict = asyncio.run(trading.evaluate(stock_order(), OpenBroker()))
+
+    assert not verdict["ok"]
+    assert any("old" in reason for reason in verdict["reasons"])
+
+
+def test_daily_order_cap_blocks_entries(monkeypatch):
+    async def fake_quote(symbol):
+        return quote()
+
+    monkeypatch.setattr(marketdata, "get_quote", fake_quote)
+    trading.set_limits({"max_orders_per_day": 1})
+    trading.record_order(
+        client_order_id="used-cap", broker="sim", source="manual", symbol="MSFT",
+        asset="stock", side="buy", intent="open", qty=1, order_type="market",
+        status="accepted",
+    )
+
+    verdict = asyncio.run(trading.evaluate(stock_order(), FakeBroker()))
+
+    assert not verdict["ok"]
+    assert any("Daily order cap" in reason for reason in verdict["reasons"])
+
+
+def test_position_size_cap_blocks_entries(monkeypatch):
+    async def fake_quote(symbol):
+        return quote()
+
+    monkeypatch.setattr(marketdata, "get_quote", fake_quote)
+    trading.set_limits({"max_position_pct": 5})
+
+    verdict = asyncio.run(trading.evaluate(stock_order(qty=10), FakeBroker()))
+
+    assert not verdict["ok"]
+    assert any("exceed 5.0% of equity" in reason for reason in verdict["reasons"])
+
+
+def test_max_open_positions_blocks_entries(monkeypatch):
+    async def fake_quote(symbol):
+        return quote()
+
+    monkeypatch.setattr(marketdata, "get_quote", fake_quote)
+    others = [position(symbol=name, value=100.0) for name in ("MSFT", "NVDA", "AMZN", "META", "GOOG")]
+
+    verdict = asyncio.run(trading.evaluate(stock_order(qty=1, stop_loss=99.0), FakeBroker(positions=others)))
+
+    assert not verdict["ok"]
+    assert any("Already holding 5 positions" in reason for reason in verdict["reasons"])
+
+
+def test_buying_power_blocks_entries(monkeypatch):
+    async def fake_quote(symbol):
+        return quote()
+
+    monkeypatch.setattr(marketdata, "get_quote", fake_quote)
+
+    verdict = asyncio.run(trading.evaluate(stock_order(qty=10), FakeBroker(buying_power=100)))
+
+    assert not verdict["ok"]
+    assert any("buying power" in reason for reason in verdict["reasons"])
+
+
+def test_blocked_account_blocks_entries(monkeypatch):
+    async def fake_quote(symbol):
+        return quote()
+
+    monkeypatch.setattr(marketdata, "get_quote", fake_quote)
+
+    verdict = asyncio.run(trading.evaluate(stock_order(), FakeBroker(blocked=True)))
+
+    assert not verdict["ok"]
+    assert any("blocked" in reason for reason in verdict["reasons"])
+
+
+@pytest.mark.parametrize("key,ceiling", sorted(trading.HARD_CEILINGS.items()))
+def test_limits_stay_under_hard_ceilings(key, ceiling):
+    with pytest.raises(ValueError, match="hard ceiling"):
+        trading.set_limits({key: ceiling + 1})
+
+    limits = trading.set_limits({key: ceiling})
+    assert limits[key] == ceiling
+
+
+@pytest.mark.parametrize("value", [0, -5, "ten"])
+def test_limits_reject_bad_values(value):
+    with pytest.raises(ValueError):
+        trading.set_limits({"max_position_pct": value})
+
+
+def test_auto_enable_requires_authorization_and_symbols(monkeypatch):
+    monkeypatch.setattr(trading, "_alert", lambda *args: None)
+
+    with pytest.raises(ValueError, match="authorize"):
+        trading.enable_auto(False)
+
+    with pytest.raises(ValueError, match="at least one symbol"):
+        trading.enable_auto(True)
+
+    trading.set_auto_config({"symbols": ["AAPL"]})
+    assert trading.enable_auto(True)["enabled"]
+
+
+def test_auto_enable_blocked_by_kill_switch(monkeypatch):
+    monkeypatch.setattr(trading, "_alert", lambda *args: None)
+    trading.set_auto_config({"symbols": ["AAPL"]})
+    trading.engage_kill("test")
+
+    with pytest.raises(ValueError, match="Kill switch"):
+        trading.enable_auto(True)
+
+
+def test_live_auto_enable_requires_phrase(monkeypatch):
+    monkeypatch.setattr(trading, "_alert", lambda *args: None)
+    monkeypatch.setenv("TRADING_LIVE_ENABLED", "true")
+    monkeypatch.setenv("ALPACA_LIVE_KEY_ID", "key")
+    monkeypatch.setenv("ALPACA_LIVE_SECRET", "secret")
+    monkeypatch.setitem(trading._BROKERS, "alpaca_live", FakeLiveBroker())
+    monkeypatch.setattr(trading, "_mode", "alpaca_live")
+    trading.set_auto_config({"symbols": ["AAPL"]})
+
+    with pytest.raises(ValueError, match="AUTO LIVE"):
+        trading.enable_auto(True)
+
+    assert trading.enable_auto(True, "AUTO LIVE")["enabled"]
+
+
+def test_guard_report_lists_blockers(monkeypatch):
+    trading.engage_kill("manual")
+
+    report = trading.guard_report()
+
+    assert not report["orders"]["allowed"]
+    assert any("Kill switch" in reason for reason in report["orders"]["blockers"])
+    assert not report["auto"]["allowed"]
+    assert not report["live"]["ready"]
+    assert [check["key"] for check in report["live"]["checks"]] == ["flag", "keys"]
+    assert report["live"]["confirmation"] == "ENABLE LIVE TRADING"
+
+
+def test_guard_report_clear_when_safe(monkeypatch):
+    monkeypatch.setattr(trading, "_orders_today", lambda broker: 0)
+
+    report = trading.guard_report(
+        {"equity": 10_000, "blocked": False, "day_pnl_pct": -0.5}
+    )
+
+    assert report["orders"]["allowed"]
+    assert report["orders"]["blockers"] == []
+    # Auto-trading is still blocked until it has symbols.
+    assert not report["auto"]["allowed"]
+    assert report["auto"]["blockers"] == ["Add at least one symbol to the auto-trader."]
+
+
+def test_guard_report_uses_account_state(monkeypatch):
+    monkeypatch.setattr(trading, "_orders_today", lambda broker: 0)
+
+    report = trading.guard_report(
+        {"equity": 9_700, "blocked": True, "day_pnl_pct": -3.0}
+    )
+
+    blockers = " ".join(report["orders"]["blockers"])
+    assert "blocked" in blockers
+    assert "3.00%" in blockers
+

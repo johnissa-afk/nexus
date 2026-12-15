@@ -203,6 +203,71 @@ export default function Trading() {
   )
 }
 
+/* ------------------------------------------------------------- GUARDRAILS */
+
+function Guards({ status }) {
+  const guards = status?.guards
+  if (!guards) return null
+
+  const { live, orders, auto } = guards
+  const autoBlocked = !auto.enabled && auto.blockers.length > 0
+  const liveBlocked = !live.ready
+
+  return (
+    <article className="panel tr-guards">
+      <div className="panel-head">
+        <div><span className="eyebrow">PRE-FLIGHT</span><h3>Trading guardrails</h3></div>
+        <span className={`tr-pill ${orders.allowed ? 'green' : 'red'}`}>
+          {orders.allowed ? 'CLEAR' : 'BLOCKED'}
+        </span>
+      </div>
+
+      <div className="sec-rows">
+        <div className="sec-row">
+          <span>Broker &amp; daily guards</span>
+          <b className={orders.allowed ? 'green' : 'red'}>{orders.allowed ? 'CLEAR' : 'BLOCKED'}</b>
+        </div>
+        {orders.blockers.map(text => (
+          <div className="sec-row" key={text}><span className="red">{text}</span></div>
+        ))}
+        <div className="sec-row">
+          <span>New orders today</span>
+          <b className={orders.orders_today >= orders.max_orders_per_day ? 'red' : ''}>
+            {orders.orders_today} / {orders.max_orders_per_day}
+          </b>
+        </div>
+
+        <div className="sec-row">
+          <span>LIVE mode</span>
+          <b className={live.active ? 'red' : liveBlocked ? 'muted' : 'amber'}>
+            {live.active ? 'ACTIVE' : liveBlocked ? 'NOT AVAILABLE' : 'READY TO ENABLE'}
+          </b>
+        </div>
+        {liveBlocked && live.checks.filter(check => !check.ok).map(check => (
+          <div className="sec-row" key={check.key}>
+            <span className="muted">{check.label}: {check.detail}</span>
+          </div>
+        ))}
+
+        <div className="sec-row">
+          <span>Auto-trader</span>
+          <b className={auto.enabled ? 'amber' : autoBlocked ? 'red' : 'green'}>
+            {auto.enabled ? 'ON' : autoBlocked ? 'BLOCKED' : 'READY TO ENABLE'}
+          </b>
+        </div>
+        {autoBlocked && auto.blockers.map(text => (
+          <div className="sec-row" key={text}><span className="red">{text}</span></div>
+        ))}
+      </div>
+
+      <p className="muted tr-note">
+        These are account-wide guards. Every ticket still runs its own stop-loss, risk, size, price and
+        buying-power checks. Closing a position is always allowed, even while the kill switch is engaged.
+      </p>
+    </article>
+  )
+}
+
 /* ---------------------------------------------------------------- MARKET */
 
 function Market() {
@@ -411,6 +476,7 @@ function Trade({ status, run, setError }) {
 
   return (
     <>
+      <Guards status={status} />
       <div className="monitor-grid">
         <article className="panel">
           <div className="panel-head">
@@ -882,6 +948,7 @@ function RiskMode({ status, run }) {
 
   return (
     <>
+      <Guards status={status} />
       <div className="monitor-grid">
         <article className="panel">
           <div className="panel-head"><div><span className="eyebrow">BROKER</span><h3>Mode</h3></div></div>

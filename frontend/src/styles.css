@@ -3044,6 +3044,7 @@ button.nav-item:not(.selected):hover {
 
 .tr-pill.cyan { color: #60d7ec; border-color: #28647a; }
 .tr-pill.amber { color: #f0b34a; border-color: #6e5522; }
+.tr-pill.green { color: #7ee0a8; border-color: #2f6b4a; }
 .tr-pill.red { color: #ff9b9b; border-color: #713d43; background: rgba(255, 90, 90, .08); }
 
 .tr-form {

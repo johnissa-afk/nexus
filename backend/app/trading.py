@@ -648,11 +648,13 @@ class AlpacaBroker:
         legs_ok = (not needs_stop) or any((leg.get("order_type") or leg.get("type")) == "stop" for leg in legs)
         return {"id": data.get("id"), "status": data.get("status", "submitted"), "legs_ok": legs_ok}
 
-    async def cancel_order(self, order_id: str) -> None:
+    async def cancel_order(self, order_id: str) -> bool:
         try:
             await self._request("DELETE", f"/v2/orders/{order_id}")
-        except BrokerError:
-            pass
+            return True
+        except BrokerError as error:
+            log_event("critical", f"Cancel of order {order_id} failed: {error}")
+            return False
 
     async def close_position(self, symbol: str) -> dict:
         open_orders = await self._request("GET", "/v2/orders", params={"status": "open", "symbols": symbol, "limit": 50}) or []
@@ -991,6 +993,96 @@ def _verdict(reasons, warnings, estimate) -> dict:
     return {"ok": not reasons, "reasons": reasons, "warnings": warnings, "estimate": estimate}
 
 
+def _live_checks() -> list[dict]:
+    configured = _BROKERS["alpaca_live"].configured
+    flag = live_enabled()
+
+    return [
+        {"key": "flag", "label": "TRADING_LIVE_ENABLED=true in backend/.env",
+         "ok": flag,
+         "detail": "Real-money switch is on." if flag
+         else "Set TRADING_LIVE_ENABLED=true and restart the backend."},
+        {"key": "keys", "label": "Alpaca live API keys configured",
+         "ok": configured,
+         "detail": "Live keys are present." if configured
+         else "Set ALPACA_LIVE_KEY_ID and ALPACA_LIVE_SECRET in backend/.env."},
+    ]
+
+
+def guard_report(account: dict | None = None, error: str | None = None) -> dict:
+    """Plain-language reasons why live trading, new orders, or auto-trading are blocked."""
+    limits = get_limits()
+    kill = get_kill()
+    broker = current_broker()
+    checks = _live_checks()
+    orders_today = _orders_today(broker.name)
+
+    order_blockers: list[str] = []
+
+    if error:
+        order_blockers.append(f"Broker status is unavailable ({error}).")
+
+    if kill["engaged"]:
+        order_blockers.append(f"Kill switch is engaged ({kill['reason']}).")
+
+    if account is not None:
+        if not account.get("equity") or account["equity"] <= 0:
+            order_blockers.append("Account equity is unavailable.")
+
+        if account.get("blocked"):
+            order_blockers.append("The broker reports the account is blocked.")
+
+        day_pct = account.get("day_pnl_pct")
+
+        if day_pct is not None and day_pct <= -limits["daily_loss_pct"]:
+            order_blockers.append(
+                f"Day loss {day_pct:.2f}% has reached the {limits['daily_loss_pct']}% limit."
+            )
+
+    if orders_today >= limits["max_orders_per_day"]:
+        order_blockers.append(
+            f"The {limits['max_orders_per_day']}-order daily cap is used up."
+        )
+
+    auto_blockers: list[str] = []
+    config = get_auto_config()
+
+    if kill["engaged"]:
+        auto_blockers.append("Release the kill switch first.")
+
+    if not config["symbols"]:
+        auto_blockers.append("Add at least one symbol to the auto-trader.")
+
+    if broker.live and not all(check["ok"] for check in checks):
+        auto_blockers.append("Live trading is not ready (see the live checklist).")
+
+    if _lock_held_elsewhere():
+        auto_blockers.append("Another NEXUS process holds the trading lock.")
+
+    return {
+        "live": {
+            "ready": all(check["ok"] for check in checks),
+            "active": _mode == "alpaca_live",
+            "confirmation": "ENABLE LIVE TRADING",
+            "checks": checks,
+        },
+        "orders": {
+            "allowed": not order_blockers,
+            "blockers": order_blockers,
+            "orders_today": orders_today,
+            "max_orders_per_day": limits["max_orders_per_day"],
+            "confirmation": "LIVE" if broker.live else None,
+        },
+        "auto": {
+            "enabled": _auto["enabled"],
+            "allowed": not auto_blockers,
+            "blockers": auto_blockers,
+            "confirmation": "AUTO LIVE" if broker.live else None,
+        },
+    }
+
+
+
 async def check_daily_loss(broker) -> None:
     """Engage the kill switch if today's loss limit is breached, even with no order."""
     if get_kill()["engaged"]:
@@ -1003,8 +1095,8 @@ async def check_daily_loss(broker) -> None:
 
         if pct <= -get_limits()["daily_loss_pct"]:
             engage_kill(f"Daily loss limit reached ({pct:.2f}%).")
-    except Exception:
-        pass
+    except Exception as error:
+        log_event("warning", f"Daily loss check could not run: {type(error).__name__}: {error}")
 
 
 async def suggest_order(symbol: str, side: str, atr_mult: float = 2.0, reward_risk: float = 2.0) -> dict:
@@ -1107,7 +1199,10 @@ async def submit_order(body: dict, source: str = "manual", confirm: str = "") ->
             engage_kill(f"Stop not confirmed on {order['symbol']}")
 
             if result["id"] and hasattr(broker, "cancel_order"):
-                await broker.cancel_order(result["id"])
+                if not await broker.cancel_order(result["id"]):
+                    log_event("critical", f"{order['symbol']}: could not cancel the unprotected order. Cancel it at the broker now.")
+                    _alert("UNPROTECTED order not cancelled",
+                           f"{order['symbol']}: stop missing and cancel failed. Check the broker immediately.")
         else:
             venue = "LIVE" if broker.live else ("PAPER" if broker.name != "sim" else "SIM")
             _alert(
@@ -1140,6 +1235,9 @@ async def close_position(symbol: str) -> dict:
             result = await broker.close_position(symbol)
         except BrokerError as error:
             update_order(ledger_id, status="rejected", message=str(error)[:400])
+            log_event("critical", f"Close of {symbol} failed: {error}. Its stop/target orders may already be cancelled.")
+            _alert("Close failed", f"{symbol}: {error}. The position may be unprotected. Check the broker now.")
+            engage_kill(f"Close of {symbol} failed")
             raise OrderRejected([str(error)], ledger_id)
 
         update_order(ledger_id, status=result.get("status", "submitted"), broker_order_id=result.get("id"))
@@ -1302,7 +1400,10 @@ async def run_backtest(strategy, params, symbols, range_, allow_short, cost_pct)
         raise ValueError("Backtest 1 to 10 symbols.")
 
     all_bars = await asyncio.gather(*(marketdata.get_bars(s, range_) for s in cleaned))
-    return await asyncio.to_thread(backtest.run_backtest, dict(zip(cleaned, all_bars)), strategy, params, allow_short, cost_pct)
+    auto, limits = get_auto_config(), get_limits()
+    return await asyncio.to_thread(
+        backtest.run_backtest, dict(zip(cleaned, all_bars)), strategy, params, allow_short, cost_pct,
+        True, auto["atr_mult"], auto["reward_risk"], limits["risk_per_trade_pct"], limits["max_position_pct"])
 
 
 # ------------------------------------------------------------------- status
@@ -1361,12 +1462,16 @@ async def status() -> dict:
         out["market_open"] = await broker.clock()
         baseline = _day_baseline(broker.name, out["account"]["equity"], out["account"].get("last_equity"))
         out["account"]["day_pnl"] = round(out["account"]["equity"] - baseline, 2)
+        out["account"]["day_pnl_pct"] = (
+            round((out["account"]["equity"] - baseline) / baseline * 100, 2) if baseline else None
+        )
         await refresh_ledger()
     except BrokerError as error:
         out["error"] = str(error)
     except Exception as error:
         out["error"] = f"{type(error).__name__}: {error}"
 
+    out["guards"] = guard_report(out.get("account"), out.get("error"))
     return out
 
 
@@ -1412,15 +1517,21 @@ def auto_state() -> dict:
     return {**_auto, "config": get_auto_config()}
 
 
-def _acquire_lock() -> bool:
-    if LOCK_PATH.exists():
-        try:
-            pid = int(LOCK_PATH.read_text().strip())
+def _lock_held_elsewhere() -> bool:
+    if not LOCK_PATH.exists():
+        return False
 
-            if pid != os.getpid() and psutil.pid_exists(pid):
-                return False
-        except (ValueError, OSError):
-            pass
+    try:
+        pid = int(LOCK_PATH.read_text().strip())
+    except (ValueError, OSError):
+        return False
+
+    return pid != os.getpid() and psutil.pid_exists(pid)
+
+
+def _acquire_lock() -> bool:
+    if _lock_held_elsewhere():
+        return False
 
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     LOCK_PATH.write_text(str(os.getpid()))
@@ -1447,6 +1558,12 @@ def enable_auto(authorized: bool, confirm: str = "") -> dict:
 
     if get_kill()["engaged"]:
         raise ValueError("Kill switch is engaged. Release it first.")
+
+    if broker.live:
+        missing = [check["label"] for check in _live_checks() if not check["ok"]]
+
+        if missing:
+            raise ValueError(f"Live trading is not ready: {', '.join(missing)}.")
 
     if broker.live and confirm != "AUTO LIVE":
         raise ValueError('Live auto-trading needs the exact phrase "AUTO LIVE".')
