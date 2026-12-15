@@ -77,12 +77,14 @@ NEXUS is a local-first dashboard with six active modules:
   listed with severity and category, the baseline can be any completed scan of
   the same start URL, and the baseline report can be reopened in one click.
 - Trading Intelligence: local simulator, Alpaca paper, and opt-in Alpaca live.
-  Backtests, charts, risk limits, stops on every entry, kill switch, and an optional
+  Backtests (SMA crossover, SMA crossover + trend filter, RSI mean reversion),
+  charts, risk limits, stops on every entry, kill switch, and an optional
   SMA auto-trader. The mode always resets to the simulator and auto-trading to OFF
   when the backend restarts. A read-only connection test checks paper or live keys
-  before you switch, and a background poller toasts when Alpaca orders fill, cancel,
-  expire, or are rejected. A once-per-day digest after the US close reports equity,
-  day P&L, and open positions when there was activity.
+  before you switch, a pre-flight guardrails panel names exactly what is blocking
+  new orders, live mode, or the auto-trader, and a background poller toasts when
+  Alpaca orders fill, cancel, expire, or are rejected. A once-per-day digest after
+  the US close reports equity, day P&L, and open positions when there was activity.
 - Local data backup: download a consistent SQLite snapshot, keep timestamped
   copies under `backend/data/backups` (last 10 by default), and restore a copy
   with a typed confirmation. A safety snapshot is written before every restore.
@@ -334,6 +336,21 @@ All `/api` routes require a signed-in session unless noted.
 - `GET /api/trading/auto`, `PUT /api/trading/auto/config`, `GET /api/trading/auto/preview`
 - `POST /api/trading/auto/enable` — enable with authorization and confirmation
 - `POST /api/trading/auto/disable` — stop the auto-trader
+
+**Backtest strategies** (each run uses the auto-trader's managed mechanics)
+- `sma_cross` — fast/slow SMA; long while fast > slow, short when allowed and fast < slow.
+  Params: `fast`, `slow` (2 <= fast < slow <= 400; defaults 20/50).
+- `sma_trend` — the same crossover with a trend filter: longs only while close > trend SMA,
+  shorts only while close < trend SMA. Params: `fast`, `slow`, `trend` (20 <= trend <= 400;
+  defaults 20/50/200).
+- `rsi_reversion` — RSI mean reversion. Params: `period`, `low`, `high` (defaults 14/30/70).
+- Managed mode mirrors the live auto-trader: ATR stop at `atr_mult` x ATR, target at
+  `reward_risk` x the stop distance, and size = `risk_per_trade_pct` of equity divided by
+  the stop distance, capped at `max_position_pct`. Signals use bars through the prior close
+  and enter at the next open. If a bar touches both stop and target, the stop wins; a gap
+  through the stop fills at the open and pays stop-side slippage; one action per symbol per
+  bar. Parameters are judged on the last 30% out-of-sample with verdicts No edge,
+  Inconclusive, or Shadow candidate (paper-trade next, never a live signal).
 
 **Data**
 - `GET /api/backup` — local backup list, database size, backup directory

@@ -135,6 +135,51 @@ describe('dashboard module smoke tests', () => {
     expect(screen.getByText('3 / 20')).toBeInTheDocument()
   })
 
+  it('offers the SMA trend backtest strategy and sends its trend parameter', async () => {
+    const fetchMock = installFetch({
+      '/api/trading/status': {
+        mode: 'sim',
+        market_open: false,
+        kill: { engaged: false },
+        account: { equity: 10000, cash: 10000, day_pnl: 0 },
+        limits: {},
+        positions: [],
+        auto: { enabled: false }
+      },
+      '/api/trading/watchlist': { quotes: [] },
+      '/api/trading/backtest': {
+        verdict: 'Inconclusive',
+        reason: 'Positive after costs but not proven.',
+        checks: [],
+        note: '',
+        symbols: [{
+          symbol: 'SPY',
+          in_sample: { total_return_pct: 4.2, profit_factor: 1.3, trades: 12 },
+          out_of_sample: { total_return_pct: 1.1, profit_factor: 1.1, trades: 5, max_drawdown_pct: 2.5 },
+          buy_hold_oos_pct: 0.9
+        }]
+      }
+    })
+
+    render(<Trading />)
+    fireEvent.click(await screen.findByRole('button', { name: 'BACKTEST' }))
+
+    const strategy = await screen.findByLabelText('STRATEGY')
+    expect(screen.queryByLabelText('TREND (SMA)')).not.toBeInTheDocument()
+
+    fireEvent.change(strategy, { target: { value: 'sma_trend' } })
+    expect(screen.getByLabelText('TREND (SMA)')).toHaveValue('200')
+
+    fireEvent.click(screen.getByRole('button', { name: /RUN BACKTEST/i }))
+    expect(await screen.findByText('Verdict: Inconclusive')).toBeInTheDocument()
+
+    const call = fetchMock.mock.calls.find(([input]) => String(input).includes('/api/trading/backtest'))
+    expect(call).toBeTruthy()
+    const body = JSON.parse(call[1].body)
+    expect(body.strategy).toBe('sma_trend')
+    expect(body.params).toEqual({ fast: 20, slow: 50, trend: 200 })
+  })
+
   it('renders Automations with the engine state', async () => {
     installFetch({
       '/api/automations': {
