@@ -3,14 +3,16 @@
 import csv
 import io
 import json
+from datetime import datetime, timedelta, timezone
 
 from app import trends
 
 
 def _seed():
     trends.init_db()
+    now = datetime.now(timezone.utc)
     trends.save_point(
-        captured_at="2026-12-01T08:00:00+00:00",
+        captured_at=now - timedelta(days=10),
         security_open=4,
         security_high=1,
         untrusted_devices=2,
@@ -21,7 +23,7 @@ def _seed():
         day_pnl_pct=1.25,
     )
     trends.save_point(
-        captured_at="2026-12-08T08:00:00+00:00",
+        captured_at=now - timedelta(hours=1),
         security_open=None,
         qa_score=91,
         portfolio_equity=1012.5,
