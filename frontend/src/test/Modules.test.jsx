@@ -180,6 +180,59 @@ describe('dashboard module smoke tests', () => {
     expect(body.params).toEqual({ fast: 20, slow: 50, trend: 200 })
   })
 
+  it('lets the auto-trader use the SMA trend strategy with default trend parameters', async () => {
+    const fetchMock = installFetch({
+      '/api/trading/status': {
+        mode: 'sim',
+        market_open: false,
+        kill: { engaged: false },
+        account: { equity: 10000, cash: 10000, day_pnl: 0 },
+        limits: {},
+        positions: [],
+        auto: {
+          enabled: false,
+          config: {
+            strategy: 'sma_cross',
+            params: { fast: 20, slow: 50 },
+            symbols: ['SPY'],
+            allow_short: false,
+            atr_mult: 2,
+            reward_risk: 2
+          }
+        }
+      },
+      '/api/trading/watchlist': { quotes: [] },
+      '/api/trading/auto': { auto: {}, log: [] },
+      '/api/trading/auto/config': {
+        strategy: 'sma_trend',
+        params: { fast: 20, slow: 50, trend: 200 },
+        symbols: ['SPY']
+      }
+    })
+
+    render(<Trading />)
+    fireEvent.click(await screen.findByRole('button', { name: 'AUTO' }))
+
+    const strategy = await screen.findByLabelText('STRATEGY')
+    expect(screen.queryByLabelText('TREND')).not.toBeInTheDocument()
+
+    fireEvent.change(strategy, { target: { value: 'sma_trend' } })
+    expect(screen.getByLabelText('FAST')).toHaveValue('20')
+    expect(screen.getByLabelText('SLOW')).toHaveValue('50')
+    expect(screen.getByLabelText('TREND')).toHaveValue('200')
+
+    fireEvent.click(screen.getByRole('button', { name: 'SAVE' }))
+    expect(await screen.findByText('Auto-trader configuration saved.')).toBeInTheDocument()
+
+    const call = fetchMock.mock.calls.find(
+      ([input, init]) => String(input).includes('/api/trading/auto/config') && init?.method === 'PUT'
+    )
+    expect(call).toBeTruthy()
+    const body = JSON.parse(call[1].body)
+    expect(body.strategy).toBe('sma_trend')
+    expect(body.params).toEqual({ fast: 20, slow: 50, trend: 200 })
+  })
+
   it('renders Automations with the engine state', async () => {
     installFetch({
       '/api/automations': {

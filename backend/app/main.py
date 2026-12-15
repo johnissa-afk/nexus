@@ -1399,7 +1399,7 @@ class BacktestBody(BaseModel):
 
 
 class AutoConfigBody(BaseModel):
-    strategy: Literal["sma_cross", "rsi_reversion"] | None = None
+    strategy: Literal["sma_cross", "sma_trend", "rsi_reversion"] | None = None
     params: dict[str, float] | None = None
     symbols: list[str] | None = Field(default=None, max_length=10)
     allow_short: bool | None = None

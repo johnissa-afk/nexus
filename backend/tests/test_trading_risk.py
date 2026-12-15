@@ -527,3 +527,22 @@ def test_guard_report_uses_account_state(monkeypatch):
     assert "blocked" in blockers
     assert "3.00%" in blockers
 
+
+def test_auto_config_supports_sma_trend():
+    config = trading.set_auto_config({"strategy": "sma_trend", "symbols": ["SPY"]})
+
+    assert config["strategy"] == "sma_trend"
+    assert config["params"] == {"fast": 20, "slow": 50, "trend": 200}
+
+    with pytest.raises(ValueError, match="Trend filter"):
+        trading.set_auto_config({"params": {"trend": 10}})
+
+    with pytest.raises(ValueError, match="SMA needs"):
+        trading.set_auto_config({"params": {"fast": 60, "slow": 50}})
+
+
+def test_auto_config_api_accepts_sma_trend():
+    from app.main import AutoConfigBody
+
+    assert AutoConfigBody(strategy="sma_trend").strategy == "sma_trend"
+

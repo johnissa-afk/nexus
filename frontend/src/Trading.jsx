@@ -10,6 +10,11 @@ import {
 import { apiFetch } from './api'
 
 const TABS = ['MARKET', 'TRADE', 'AUTO', 'BACKTEST', 'RISK & MODE']
+const AUTO_PARAM_DEFAULTS = {
+  sma_cross: { fast: 20, slow: 50 },
+  sma_trend: { fast: 20, slow: 50, trend: 200 },
+  rsi_reversion: { period: 14, low: 30, high: 70 }
+}
 const MODE_LABEL = { sim: 'SIMULATOR', alpaca_paper: 'ALPACA PAPER', alpaca_live: 'LIVE · REAL MONEY' }
 const COIN_TICKERS = ['BTC', 'ETH', 'XRP', 'DOGE', 'SOL', 'ADA', 'LTC', 'BNB', 'DOT', 'AVAX', 'SHIB', 'MATIC', 'LINK', 'TRX']
 const COIN_TYPOS = { DODGE: 'DOGE' }
@@ -677,8 +682,9 @@ function Auto({ status, run, refresh }) {
           <Field label="STRATEGY">
             <select value={config.strategy} disabled={enabled}
               onChange={e => setConfig(prev => ({ ...prev, strategy: e.target.value,
-                params: e.target.value === 'sma_cross' ? { fast: 20, slow: 50 } : { period: 14, low: 30, high: 70 } }))}>
+                params: AUTO_PARAM_DEFAULTS[e.target.value] }))}>
               <option value="sma_cross">SMA crossover</option>
+              <option value="sma_trend">SMA crossover + trend filter</option>
               <option value="rsi_reversion">RSI mean reversion</option>
             </select>
           </Field>
