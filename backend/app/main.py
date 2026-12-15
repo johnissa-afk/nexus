@@ -1390,7 +1390,7 @@ class SizeBody(BaseModel):
 
 
 class BacktestBody(BaseModel):
-    strategy: Literal["sma_cross", "rsi_reversion"]
+    strategy: Literal["sma_cross", "sma_trend", "rsi_reversion"]
     params: dict[str, float] = Field(default_factory=dict)
     symbols: list[str] = Field(min_length=1, max_length=10)
     range: Literal["1y", "2y", "5y", "10y"] = "5y"

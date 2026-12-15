@@ -13,11 +13,12 @@ Conventions:
 import math
 from statistics import mean, pstdev
 
-from .marketdata import rsi, sma
+from .marketdata import atr as atr_series, rsi, sma
 
-STRATEGIES = ("sma_cross", "rsi_reversion")
+STRATEGIES = ("sma_cross", "sma_trend", "rsi_reversion")
 DEFAULT_PARAMS = {
     "sma_cross": {"fast": 20, "slow": 50},
+    "sma_trend": {"fast": 20, "slow": 50, "trend": 200},
     "rsi_reversion": {"period": 14, "low": 30, "high": 70},
 }
 OOS_FRACTION = 0.30
@@ -37,9 +38,12 @@ def clean_params(strategy: str, params: dict | None) -> dict:
         if key in merged and isinstance(value, (int, float)):
             merged[key] = int(value)
 
-    if strategy == "sma_cross":
+    if strategy in ("sma_cross", "sma_trend"):
         if not (2 <= merged["fast"] < merged["slow"] <= 400):
             raise ValueError("SMA needs 2 <= fast < slow <= 400.")
+
+        if strategy == "sma_trend" and not (20 <= merged["trend"] <= 400):
+            raise ValueError("Trend filter needs 20 <= trend <= 400.")
     else:
         if not (2 <= merged["period"] <= 100):
             raise ValueError("RSI period must be 2-100.")
@@ -53,16 +57,25 @@ def targets(strategy: str, params: dict, closes: list[float], allow_short: bool)
     """Desired position (-1, 0, 1) after each bar's close."""
     out = [0] * len(closes)
 
-    if strategy == "sma_cross":
+    if strategy in ("sma_cross", "sma_trend"):
         fast, slow = sma(closes, params["fast"]), sma(closes, params["slow"])
+        trend = sma(closes, params["trend"]) if strategy == "sma_trend" else None
 
         for index in range(len(closes)):
             if fast[index] is None or slow[index] is None:
                 continue
 
-            if fast[index] > slow[index]:
+            if trend is not None:
+                if trend[index] is None:
+                    continue
+
+                up, down = closes[index] > trend[index], closes[index] < trend[index]
+            else:
+                up = down = True
+
+            if fast[index] > slow[index] and up:
                 out[index] = 1
-            elif fast[index] < slow[index] and allow_short:
+            elif fast[index] < slow[index] and down and allow_short:
                 out[index] = -1
 
         return out
@@ -138,6 +151,115 @@ def simulate(bars: list[dict], strategy: str, params: dict, allow_short: bool, c
     return {"returns": returns, "trades": trades}
 
 
+def simulate_managed(bars: list[dict], strategy: str, params: dict, allow_short: bool, cost_side: float,
+                     atr_mult: float = 2.0, reward_risk: float = 2.0,
+                     risk_pct: float = 1.0, max_position_pct: float = 10.0) -> dict:
+    """Mirrors the live auto-trader: ATR stop, reward:risk target, risk-based sizing.
+
+    - Decision at bar i uses data through bar i-1; entry at bar i's open.
+    - Stop and target are checked inside the bar; if both could trigger, the stop wins.
+    - A gap through the stop fills at the open. Stop fills pay one extra side of cost.
+    - Like the live bot, one action per symbol per bar: an exit on a bar is not
+      followed by a re-entry until the next bar.
+    - Position size = risk_pct of equity over the stop distance, capped at max_position_pct.
+    - Returns are on total equity; trade 'ret' is the equity impact of that trade.
+    """
+    n = len(bars)
+    desired = targets(strategy, params, [b["c"] for b in bars], allow_short)
+    atrs = atr_series(bars)
+    returns = [0.0] * n
+    trades: list[dict] = []
+    pos = None
+
+    def seg(side, frac, start, end):
+        return 1 + frac * side * (end / start - 1)
+
+    for i in range(1, n):
+        o, h, l, c = bars[i]["o"], bars[i]["h"], bars[i]["l"], bars[i]["c"]
+        factor, acted = 1.0, False
+
+        def close_out(price, reason, extra_cost=0.0):
+            nonlocal pos, factor
+            leg = seg(pos["side"], pos["frac"], pos["ref"], price) - pos["frac"] * (cost_side + extra_cost)
+            factor *= leg
+            pos["tf"] *= leg
+            trades.append({"side": pos["side"], "entry_i": pos["entry_i"], "exit_i": i,
+                           "ret": pos["tf"] - 1, "reason": reason})
+            pos = None
+
+        def intraday(start_price):
+            """Resolve stop/target within the bar. Returns True if the position closed."""
+            nonlocal factor, pos
+            side = pos["side"]
+            stop_hit = l <= pos["stop"] if side > 0 else h >= pos["stop"]
+            target_hit = h >= pos["target"] if side > 0 else l <= pos["target"]
+
+            if stop_hit:
+                pos["ref"] = start_price
+                close_out(pos["stop"], "stop", extra_cost=cost_side)
+                return True
+
+            if target_hit:
+                pos["ref"] = start_price
+                close_out(pos["target"], "target")
+                return True
+
+            return False
+
+        if pos:
+            side = pos["side"]
+
+            if desired[i - 1] != side:
+                close_out(o, "signal")
+                acted = True
+            elif (side > 0 and o <= pos["stop"]) or (side < 0 and o >= pos["stop"]):
+                close_out(o, "stop", extra_cost=cost_side)
+                acted = True
+            elif (side > 0 and o >= pos["target"]) or (side < 0 and o <= pos["target"]):
+                close_out(o, "target")
+                acted = True
+            else:
+                gap = seg(side, pos["frac"], pos["ref"], o)
+                factor *= gap
+                pos["tf"] *= gap
+                pos["ref"] = o
+
+                if intraday(o):
+                    acted = True
+                else:
+                    move = seg(side, pos["frac"], o, c)
+                    factor *= move
+                    pos["tf"] *= move
+                    pos["ref"] = c
+
+        if pos is None and not acted and desired[i - 1] != 0 and atrs[i - 1]:
+            side = desired[i - 1]
+            distance = atr_mult * atrs[i - 1]
+            frac = min(risk_pct / 100 / (distance / o), max_position_pct / 100) if distance > 0 else 0.0
+
+            if frac > 0 and (side > 0 or allow_short):
+                pos = {"side": side, "frac": frac, "entry_i": i, "ref": o, "tf": 1 - frac * cost_side,
+                       "stop": o - side * distance, "target": o + side * distance * reward_risk}
+                factor *= 1 - frac * cost_side
+
+                if not intraday(o):
+                    move = seg(side, frac, o, c)
+                    factor *= move
+                    pos["tf"] *= move
+                    pos["ref"] = c
+
+        returns[i] = factor - 1
+
+    if pos:
+        leg = 1 - pos["frac"] * cost_side
+        pos["tf"] *= leg
+        trades.append({"side": pos["side"], "entry_i": pos["entry_i"], "exit_i": n - 1,
+                       "ret": pos["tf"] - 1, "reason": "end"})
+        returns[-1] = (1 + returns[-1]) * leg - 1
+
+    return {"returns": returns, "trades": trades}
+
+
 def _profit_factor(trades: list[dict]) -> float | None:
     wins = sum(t["ret"] for t in trades if t["ret"] > 0)
     losses = -sum(t["ret"] for t in trades if t["ret"] < 0)
@@ -180,12 +302,12 @@ def _split(result: dict, split: int) -> tuple[dict, dict]:
 def _neighbours(strategy: str, params: dict) -> list[dict]:
     out = []
 
-    if strategy == "sma_cross":
+    if strategy in ("sma_cross", "sma_trend"):
         for fast_scale in (0.8, 1.0, 1.2):
             for slow_scale in (0.8, 1.0, 1.2):
                 fast = max(2, round(params["fast"] * fast_scale))
                 slow = max(fast + 1, round(params["slow"] * slow_scale))
-                out.append({"fast": fast, "slow": slow})
+                out.append({"fast": fast, "slow": slow, **({"trend": params["trend"]} if "trend" in params else {})})
     else:
         for period_shift in (-4, 0, 4):
             for low_shift in (-5, 0, 5):
@@ -204,9 +326,21 @@ def run_backtest(
     params: dict | None = None,
     allow_short: bool = False,
     cost_round_trip_pct: float = 0.30,
+    managed: bool = False,
+    atr_mult: float = 2.0,
+    reward_risk: float = 2.0,
+    risk_pct: float = 1.0,
+    max_position_pct: float = 10.0,
 ) -> dict:
     params = clean_params(strategy, params)
     cost_side = max(0.0, cost_round_trip_pct) / 100 / 2
+    if managed:
+        def sim(bars, prm, short, cost):
+            return simulate_managed(bars, strategy, prm, short, cost, atr_mult, reward_risk, risk_pct, max_position_pct)
+    else:
+        def sim(bars, prm, short, cost):
+            return simulate(bars, strategy, prm, short, cost)
+
     per_symbol, base_results, stress_results, splits = [], [], [], []
     window_days = 0
 
@@ -215,8 +349,8 @@ def run_backtest(
             raise ValueError(f"{symbol}: need at least 120 daily bars (got {len(bars)}).")
 
         split = int(len(bars) * (1 - OOS_FRACTION))
-        base = simulate(bars, strategy, params, allow_short, cost_side)
-        stress = simulate(bars, strategy, params, allow_short, cost_side * 2)
+        base = sim(bars, params, allow_short, cost_side)
+        stress = sim(bars, params, allow_short, cost_side * 2)
         ins, oos = _split(base, split)
         window_days = max(window_days, len(bars))
         hold = bars[-1]["c"] / bars[split]["c"] - 1
@@ -257,7 +391,7 @@ def run_backtest(
     sensitivity = 0
 
     for neighbour in _neighbours(strategy, params):
-        results = [simulate(bars, strategy, neighbour, allow_short, cost_side) for bars in series.values()]
+        results = [sim(bars, neighbour, allow_short, cost_side) for bars in series.values()]
 
         if pooled(results, "oos") > 1.0:
             sensitivity += 1
@@ -295,6 +429,7 @@ def run_backtest(
         "strategy": strategy,
         "params": params,
         "allow_short": allow_short,
+        "managed": managed,
         "cost_round_trip_pct": cost_round_trip_pct,
         "verdict": verdict,
         "reason": reason,
@@ -302,5 +437,7 @@ def run_backtest(
         "symbols": per_symbol,
         "pooled": {"pf_in_sample": round(pf_is, 2), "pf_out_of_sample": round(pf_oos, 2),
                    "pf_out_of_sample_2x_cost": round(pf_stress, 2), "trades": total_trades},
-        "note": "Signals trade at the next bar's open. Past performance does not predict future results.",
+        "note": ("Matches the live auto-trader: ATR stop, reward:risk target and risk-based sizing. " if managed
+                 else "Unmanaged: always fully invested, no stops or targets (not what the live bot trades). ")
+                + "Signals trade at the next bar's open. Past performance does not predict future results.",
     }

@@ -778,7 +778,7 @@ function Auto({ status, run, refresh }) {
 /* -------------------------------------------------------------- BACKTEST */
 
 function Backtest() {
-  const [form, setForm] = useState({ strategy: 'sma_cross', fast: 20, slow: 50, period: 14, low: 30, high: 70,
+  const [form, setForm] = useState({ strategy: 'sma_cross', fast: 20, slow: 50, trend: 200, period: 14, low: 30, high: 70,
     symbols: 'SPY, AAPL, MSFT, QQQ', range: '5y', allow_short: false, cost_pct: 0.3 })
   const [result, setResult] = useState(null)
   const [error, setError] = useState(null)
@@ -790,6 +790,8 @@ function Backtest() {
     setResult(null)
     const params = form.strategy === 'sma_cross'
       ? { fast: Number(form.fast), slow: Number(form.slow) }
+      : form.strategy === 'sma_trend'
+      ? { fast: Number(form.fast), slow: Number(form.slow), trend: Number(form.trend) }
       : { period: Number(form.period), low: Number(form.low), high: Number(form.high) }
 
     try {
@@ -817,13 +819,17 @@ function Backtest() {
           <Field label="STRATEGY">
             <select value={form.strategy} onChange={e => set('strategy', e.target.value)}>
               <option value="sma_cross">SMA crossover</option>
+              <option value="sma_trend">SMA crossover + trend filter</option>
               <option value="rsi_reversion">RSI mean reversion</option>
             </select>
           </Field>
-          {form.strategy === 'sma_cross' ? (
+          {form.strategy !== 'rsi_reversion' ? (
             <>
               <Field label="FAST"><input value={form.fast} onChange={e => set('fast', e.target.value)} /></Field>
               <Field label="SLOW"><input value={form.slow} onChange={e => set('slow', e.target.value)} /></Field>
+              {form.strategy === 'sma_trend' && (
+                <Field label="TREND (SMA)"><input value={form.trend} onChange={e => set('trend', e.target.value)} /></Field>
+              )}
             </>
           ) : (
             <>
