@@ -8,7 +8,7 @@ NEXUS is a local-first dashboard with six active modules:
 5. Trading Intelligence (simulator and Alpaca paper by default; live is opt-in)
 6. System Monitor
 
-## Current milestone (v0.10.1)
+## Current milestone (v0.11.0)
 - React dashboard with all six modules active. Sensitive modules stay behind
   explicit authorization, typed confirmations, or both.
 - FastAPI backend with chat, conversation, telemetry, automation, security, QA,

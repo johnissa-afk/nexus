@@ -34,7 +34,7 @@ from . import (
 logger = logging.getLogger("nexus")
 
 APP_NAME = os.getenv("APP_NAME", "NEXUS")
-APP_VERSION = "0.10.1"
+APP_VERSION = "0.11.0"
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")

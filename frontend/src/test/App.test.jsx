@@ -80,7 +80,7 @@ describe('App authentication gate', () => {
         return response({ ok: true })
       }
 
-      if (url === '/api/health') return response({ version: '0.10.1' })
+      if (url === '/api/health') return response({ version: '0.11.0' })
       if (url === '/api/ai/status') return response({ providers: {} })
       if (url === '/api/conversations') return response({ conversations: [] })
       if (url === '/api/backup') return response({ backups: [] })
@@ -136,7 +136,7 @@ describe('App authentication gate', () => {
         return response({ ok: true })
       }
 
-      if (url === '/api/health') return response({ version: '0.10.1' })
+      if (url === '/api/health') return response({ version: '0.11.0' })
       if (url === '/api/ai/status') return response({ providers: {} })
       if (url === '/api/conversations') return response({ conversations: [] })
       if (url === '/api/backup') return response({ backups: [] })
