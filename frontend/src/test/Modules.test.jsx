@@ -170,6 +170,16 @@ describe('dashboard module smoke tests', () => {
     fireEvent.change(strategy, { target: { value: 'sma_trend' } })
     expect(screen.getByLabelText('TREND (SMA)')).toHaveValue('200')
 
+    const marketFilter = screen.getByRole('checkbox', { name: /Market filter/i })
+    expect(marketFilter).not.toBeChecked()
+    expect(screen.queryByLabelText('MARKET SYMBOL')).not.toBeInTheDocument()
+
+    fireEvent.click(marketFilter)
+    expect(screen.getByLabelText('MARKET SYMBOL')).toHaveValue('SPY')
+    expect(screen.getByLabelText('MARKET SMA')).toHaveValue('200')
+    fireEvent.change(screen.getByLabelText('MARKET SYMBOL'), { target: { value: 'qqq' } })
+    fireEvent.change(screen.getByLabelText('MARKET SMA'), { target: { value: '150' } })
+
     fireEvent.click(screen.getByRole('button', { name: /RUN BACKTEST/i }))
     expect(await screen.findByText('Verdict: Inconclusive')).toBeInTheDocument()
 
@@ -178,6 +188,9 @@ describe('dashboard module smoke tests', () => {
     const body = JSON.parse(call[1].body)
     expect(body.strategy).toBe('sma_trend')
     expect(body.params).toEqual({ fast: 20, slow: 50, trend: 200 })
+    expect(body.market_filter).toBe(true)
+    expect(body.market_symbol).toBe('QQQ')
+    expect(body.market_sma).toBe(150)
   })
 
   it('lets the auto-trader use the SMA trend strategy with default trend parameters', async () => {
@@ -221,6 +234,16 @@ describe('dashboard module smoke tests', () => {
     expect(screen.getByLabelText('SLOW')).toHaveValue('50')
     expect(screen.getByLabelText('TREND')).toHaveValue('200')
 
+    const marketFilter = screen.getByRole('checkbox', { name: /Market filter/i })
+    expect(marketFilter).not.toBeChecked()
+    expect(screen.queryByLabelText('MARKET SYMBOL')).not.toBeInTheDocument()
+
+    fireEvent.click(marketFilter)
+    expect(screen.getByLabelText('MARKET SYMBOL')).toHaveValue('SPY')
+    expect(screen.getByLabelText('MARKET SMA')).toHaveValue('200')
+    fireEvent.change(screen.getByLabelText('MARKET SYMBOL'), { target: { value: 'QQQ' } })
+    fireEvent.change(screen.getByLabelText('MARKET SMA'), { target: { value: '150' } })
+
     fireEvent.click(screen.getByRole('button', { name: 'SAVE' }))
     expect(await screen.findByText('Auto-trader configuration saved.')).toBeInTheDocument()
 
@@ -231,6 +254,9 @@ describe('dashboard module smoke tests', () => {
     const body = JSON.parse(call[1].body)
     expect(body.strategy).toBe('sma_trend')
     expect(body.params).toEqual({ fast: 20, slow: 50, trend: 200 })
+    expect(body.market_filter).toBe(true)
+    expect(body.market_symbol).toBe('QQQ')
+    expect(body.market_sma).toBe(150)
   })
 
   it('renders Automations with the engine state', async () => {

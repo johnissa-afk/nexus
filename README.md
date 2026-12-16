@@ -79,7 +79,9 @@ NEXUS is a local-first dashboard with six active modules:
 - Trading Intelligence: local simulator, Alpaca paper, and opt-in Alpaca live.
   Backtests (SMA crossover, SMA crossover + trend filter, RSI mean reversion),
   charts, risk limits, stops on every entry, kill switch, and an optional
-  auto-trader (SMA crossover, SMA + trend filter, or RSI mean reversion). The mode always resets to the simulator and auto-trading to OFF
+  auto-trader (SMA crossover, SMA + trend filter, or RSI mean reversion) with an
+  optional market-regime filter that blocks new longs in a risk-off market. The mode
+  always resets to the simulator and auto-trading to OFF
   when the backend restarts. A read-only connection test checks paper or live keys
   before you switch, a pre-flight guardrails panel names exactly what is blocking
   new orders, live mode, or the auto-trader, and a background poller toasts when
@@ -352,6 +354,14 @@ All `/api` routes require a signed-in session unless noted.
   bar. Parameters are judged on the last 30% out-of-sample with verdicts No edge,
   Inconclusive, or Shadow candidate (paper-trade next, never a live signal). The AUTO tab
   can run any of these three strategies with the same stops, targets, and sizing.
+- Optional market filter: `market_filter` (default off), `market_symbol` (default `SPY`),
+  and `market_sma` (20–400, default 200). When on, new longs are blocked unless the market
+  symbol's latest completed close is above its N-day SMA. Existing longs are not exited by
+  the filter, short entries are not gated, and risk-off or missing/short market history
+  fails closed. Backtests align the market bar by date using the latest bar on or before each
+  signal bar (no lookahead); the auto-trader applies the same check to completed daily bars.
+  Its dry run and log show `blocked` with the reason (market risk-off or data unavailable).
+  Use a market symbol such as `SPY` or `QQQ`, not a crypto pair.
 
 **Data**
 - `GET /api/backup` — local backup list, database size, backup directory

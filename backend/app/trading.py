@@ -83,7 +83,11 @@ DEFAULT_AUTO = {
     "allow_short": False,
     "atr_mult": 2.0,
     "reward_risk": 2.0,
+    "market_filter": False,
+    "market_symbol": "SPY",
+    "market_sma": 200,
 }
+MARKET_FILTER_ERROR = "Market filter symbol must be a US stock or ETF (for example SPY)."
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS trading_watchlist (
@@ -1393,17 +1397,33 @@ async def chart(symbol: str, range_: str) -> dict:
             "rsi14": marketdata.rsi(closes, 14), "atr14": marketdata.atr(bars, 14)}
 
 
-async def run_backtest(strategy, params, symbols, range_, allow_short, cost_pct) -> dict:
+async def run_backtest(strategy, params, symbols, range_, allow_short, cost_pct,
+                       market_filter=False, market_symbol="SPY", market_sma=200) -> dict:
     cleaned = list(dict.fromkeys(marketdata.clean_symbol(s) for s in symbols))
 
     if not 1 <= len(cleaned) <= 10:
         raise ValueError("Backtest 1 to 10 symbols.")
 
-    all_bars = await asyncio.gather(*(marketdata.get_bars(s, range_) for s in cleaned))
+    market_bars = None
+
+    if market_filter:
+        market_symbol = marketdata.clean_symbol(market_symbol)
+
+        if marketdata.is_crypto_pair(market_symbol):
+            raise ValueError(MARKET_FILTER_ERROR)
+
+        market_sma = backtest.clean_market_sma(market_sma)
+        fetched = await asyncio.gather(*(marketdata.get_bars(s, range_) for s in cleaned),
+                                       marketdata.get_bars(market_symbol, range_))
+        all_bars, market_bars = list(fetched[:-1]), fetched[-1]
+    else:
+        all_bars = await asyncio.gather(*(marketdata.get_bars(s, range_) for s in cleaned))
+
     auto, limits = get_auto_config(), get_limits()
     return await asyncio.to_thread(
         backtest.run_backtest, dict(zip(cleaned, all_bars)), strategy, params, allow_short, cost_pct,
-        True, auto["atr_mult"], auto["reward_risk"], limits["risk_per_trade_pct"], limits["max_position_pct"])
+        True, auto["atr_mult"], auto["reward_risk"], limits["risk_per_trade_pct"], limits["max_position_pct"],
+        market_filter=market_filter, market_symbol=market_symbol, market_sma=market_sma, market_bars=market_bars)
 
 
 # ------------------------------------------------------------------- status
@@ -1506,6 +1526,15 @@ def set_auto_config(patch: dict) -> dict:
 
         config[key] = value
 
+    market_symbol = marketdata.clean_symbol(patch.get("market_symbol", config["market_symbol"]))
+
+    if marketdata.is_crypto_pair(market_symbol):
+        raise ValueError(MARKET_FILTER_ERROR)
+
+    config["market_filter"] = bool(patch.get("market_filter", config["market_filter"]))
+    config["market_symbol"] = market_symbol
+    config["market_sma"] = backtest.clean_market_sma(patch.get("market_sma", config["market_sma"]))
+
     if _auto["enabled"]:
         raise ValueError("Disable auto-trading before changing its configuration.")
 
@@ -1591,6 +1620,32 @@ def disable_auto(reason: str = "user request") -> None:
     _release_lock()
 
 
+async def _market_context(config: dict, market_open: bool) -> dict:
+    """Latest market-filter reading from completed daily bars. Fails closed."""
+    symbol = config.get("market_symbol", "SPY")
+    days = config.get("market_sma", 200)
+    context = {"symbol": symbol, "sma_days": days, "close": None, "average": None,
+               "risk_on": False, "reason": ""}
+
+    try:
+        bars = await marketdata.get_bars(symbol, "1y")
+
+        if market_open and bars[-1]["t"] == _today():
+            bars = bars[:-1]  # today's bar is still forming
+
+        regime = backtest.market_regime(bars, days)
+    except Exception as error:
+        context["reason"] = f"Market filter data unavailable: {error}"
+        return context
+
+    if regime is None:
+        context["reason"] = f"Not enough {symbol} history for its {days}-day SMA."
+        return context
+
+    context.update(regime)
+    return context
+
+
 async def _plan_symbol(symbol: str, config: dict, positions: list[dict], market_open: bool) -> dict:
     bars = await marketdata.get_bars(symbol, "1y")
 
@@ -1600,14 +1655,26 @@ async def _plan_symbol(symbol: str, config: dict, positions: list[dict], market_
     target = backtest.current_target(config["strategy"], config["params"], [b["c"] for b in bars], config["allow_short"])
     held = next((p["qty"] for p in positions if p["symbol"] == symbol), 0.0)
     limits = get_limits()
-    plan = {"symbol": symbol, "target": target, "held": held, "action": "hold", "reason": "Position matches signal."}
+    market = await _market_context(config, market_open) if config.get("market_filter") else None
+    plan = {"symbol": symbol, "target": target, "held": held, "action": "hold", "reason": "Position matches signal.",
+            "market": market}
 
     held_sign = (held > 0) - (held < 0)
 
     if held_sign != 0 and held_sign != target:
         plan.update(action="close", reason="Signal no longer supports the position.")
     elif held == 0 and target == 1:
-        plan.update(action="open_long", reason="Bullish signal, no position.")
+        if market is not None and not market["risk_on"]:
+            if market["reason"]:
+                reason = f"{market['reason']} New longs are blocked."
+            else:
+                reason = (
+                    f"Market risk-off: {market['symbol']} {market['close']:.2f} is at or below its "
+                    f"{market['sma_days']}-day SMA {market['average']:.2f}. New longs are blocked."
+                )
+            plan.update(action="blocked", reason=reason)
+        else:
+            plan.update(action="open_long", reason="Bullish signal, no position.")
     elif held == 0 and target == -1:
         if config["allow_short"] and limits["allow_short"]:
             plan.update(action="open_short", reason="Bearish signal, no position.")
@@ -1704,8 +1771,8 @@ async def auto_tick() -> None:
         try:
             plan = await _plan_symbol(symbol, config, positions, True)
 
-            if plan["action"] == "hold":
-                _auto_record(symbol, broker.name, "hold", plan["reason"])
+            if plan["action"] in ("hold", "blocked"):
+                _auto_record(symbol, broker.name, plan["action"], plan["reason"])
                 continue
 
             if plan["action"] == "close":

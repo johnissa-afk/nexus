@@ -1396,6 +1396,9 @@ class BacktestBody(BaseModel):
     range: Literal["1y", "2y", "5y", "10y"] = "5y"
     allow_short: bool = False
     cost_pct: float = Field(default=0.30, ge=0, le=5)
+    market_filter: bool = False
+    market_symbol: str = Field(default="SPY", max_length=20)
+    market_sma: int = 200
 
 
 class AutoConfigBody(BaseModel):
@@ -1405,6 +1408,9 @@ class AutoConfigBody(BaseModel):
     allow_short: bool | None = None
     atr_mult: float | None = None
     reward_risk: float | None = None
+    market_filter: bool | None = None
+    market_symbol: str | None = Field(default=None, max_length=20)
+    market_sma: int | None = None
 
 
 class AutoEnableBody(BaseModel):
@@ -2889,6 +2895,7 @@ async def trading_backtest(request: BacktestBody):
         return await trading.run_backtest(
             request.strategy, request.params, request.symbols, request.range,
             request.allow_short, request.cost_pct,
+            request.market_filter, request.market_symbol, request.market_sma,
         )
     except ValueError as error:
         raise _bad_request(error)

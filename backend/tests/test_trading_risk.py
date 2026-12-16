@@ -1,6 +1,7 @@
 """Risk engine, order validation, and order-status alerting."""
 
 import asyncio
+from datetime import datetime
 
 import pytest
 
@@ -545,4 +546,182 @@ def test_auto_config_api_accepts_sma_trend():
     from app.main import AutoConfigBody
 
     assert AutoConfigBody(strategy="sma_trend").strategy == "sma_trend"
+
+
+def price_bars(closes):
+    return [{"t": f"2026-01-{i + 1:02d}", "o": c, "h": c, "l": c, "c": c} for i, c in enumerate(closes)]
+
+
+def install_bars(monkeypatch, mapping):
+    async def fake_get_bars(symbol, range_="1y"):
+        value = mapping[symbol]
+
+        if isinstance(value, Exception):
+            raise value
+
+        return value
+
+    monkeypatch.setattr(marketdata, "get_bars", fake_get_bars)
+
+
+def market_filter_config(**extra):
+    return trading.set_auto_config({
+        "strategy": "sma_cross", "params": {"fast": 2, "slow": 3}, "symbols": ["AAPL"], **extra,
+    })
+
+
+def test_auto_config_market_filter_defaults_and_validation():
+    defaults = trading.get_auto_config()
+    assert defaults["market_filter"] is False
+    assert defaults["market_symbol"] == "SPY" and defaults["market_sma"] == 200
+
+    config = trading.set_auto_config({"market_filter": True, "market_symbol": " qqq ", "market_sma": 150})
+    assert config["market_filter"] is True
+    assert config["market_symbol"] == "QQQ" and config["market_sma"] == 150
+
+    with pytest.raises(ValueError, match="US stock or ETF"):
+        trading.set_auto_config({"market_symbol": "BTC-USD"})
+
+    with pytest.raises(ValueError, match="Market filter SMA"):
+        trading.set_auto_config({"market_sma": 5})
+
+    with pytest.raises(ValueError, match="Invalid symbol"):
+        trading.set_auto_config({"market_symbol": "not a symbol"})
+
+    assert trading.get_auto_config()["market_symbol"] == "QQQ"
+
+
+def test_plan_symbol_blocks_new_long_when_market_risk_off(monkeypatch):
+    install_bars(monkeypatch, {"AAPL": price_bars(range(1, 27)), "SPY": price_bars(range(26, 1, -1))})
+    config = market_filter_config(market_filter=True, market_symbol="SPY", market_sma=20)
+
+    plan = asyncio.run(trading._plan_symbol("AAPL", config, [], False))
+
+    assert plan["target"] == 1
+    assert plan["action"] == "blocked"
+    assert plan["reason"].startswith("Market risk-off: SPY")
+    assert "20-day SMA" in plan["reason"] and "New longs are blocked." in plan["reason"]
+    assert plan["market"]["risk_on"] is False
+
+
+def test_plan_symbol_allows_new_long_when_market_risk_on(monkeypatch):
+    install_bars(monkeypatch, {"AAPL": price_bars(range(1, 27)), "SPY": price_bars(range(1, 27))})
+    config = market_filter_config(market_filter=True, market_symbol="SPY", market_sma=20)
+
+    plan = asyncio.run(trading._plan_symbol("AAPL", config, [], False))
+
+    assert plan["target"] == 1
+    assert plan["action"] == "open_long"
+    assert plan["market"]["risk_on"] is True
+    assert plan["reason"] == "Bullish signal, no position."
+
+
+@pytest.mark.parametrize("market_data,expected", [
+    (marketdata.MarketDataError("feed down"), "data unavailable"),
+    (price_bars([1, 2, 3]), "Not enough SPY history"),
+])
+def test_plan_symbol_blocks_long_when_market_data_unusable(monkeypatch, market_data, expected):
+    install_bars(monkeypatch, {"AAPL": price_bars(range(1, 27)), "SPY": market_data})
+    config = market_filter_config(market_filter=True, market_symbol="SPY", market_sma=20)
+
+    plan = asyncio.run(trading._plan_symbol("AAPL", config, [], False))
+
+    assert plan["target"] == 1
+    assert plan["action"] == "blocked"
+    assert expected in plan["reason"] and plan["reason"].endswith("New longs are blocked.")
+    assert plan["market"]["risk_on"] is False
+
+
+def test_market_filter_does_not_block_exits_or_new_shorts(monkeypatch):
+    install_bars(monkeypatch, {"AAPL": price_bars(range(26, 0, -1)), "SPY": price_bars(range(26, 1, -1))})
+    trading.set_limits({"allow_short": True})
+    config = market_filter_config(market_filter=True, market_symbol="SPY", market_sma=20, allow_short=True)
+
+    closing = asyncio.run(trading._plan_symbol("AAPL", config, [{"symbol": "AAPL", "qty": 5}], False))
+    shorting = asyncio.run(trading._plan_symbol("AAPL", config, [], False))
+
+    assert closing["target"] == -1 and closing["action"] == "close"
+    assert shorting["target"] == -1 and shorting["action"] == "open_short"
+
+
+def test_auto_tick_records_market_block_without_placing_order(monkeypatch):
+    broker = FakeBroker()
+
+    async def clock():
+        return True
+
+    broker.clock = clock
+    monkeypatch.setattr(trading, "current_broker", lambda: broker)
+    monkeypatch.setattr(trading, "_alert", lambda *args: None)
+
+    async def plan(symbol, config, positions, market_open):
+        return {"symbol": symbol, "target": 1, "held": 0.0, "action": "blocked",
+                "reason": "Market risk-off: SPY 100.00 is at or below its 200-day SMA 120.00. New longs are blocked."}
+
+    async def should_not_submit(*args, **kwargs):
+        raise AssertionError("a blocked plan must never submit an order")
+
+    class FixedDateTime:
+        @staticmethod
+        def now(tz=None):
+            return datetime(2026, 12, 14, 11, 0, tzinfo=tz)
+
+    monkeypatch.setattr(trading, "_plan_symbol", plan)
+    monkeypatch.setattr(trading, "submit_order", should_not_submit)
+    monkeypatch.setattr(trading, "datetime", FixedDateTime)
+    trading.set_auto_config({"symbols": ["AAPL"], "market_filter": True})
+    trading.enable_auto(True)
+
+    asyncio.run(trading.auto_tick())
+
+    log = trading.auto_log()
+    assert log[0]["action"] == "blocked"
+    assert "Market risk-off" in log[0]["detail"]
+    assert trading.auto_state()["enabled"]
+
+
+def test_auto_and_backtest_api_accept_market_filter():
+    from app.main import AutoConfigBody, BacktestBody
+
+    auto = AutoConfigBody(market_filter=True, market_symbol="QQQ", market_sma=150)
+    assert (auto.market_filter, auto.market_symbol, auto.market_sma) == (True, "QQQ", 150)
+
+    backtest = BacktestBody(strategy="sma_cross", symbols=["AAPL"], market_filter=True,
+                            market_symbol="qqq", market_sma=150)
+    assert (backtest.market_filter, backtest.market_symbol, backtest.market_sma) == (True, "qqq", 150)
+
+
+def test_trading_run_backtest_forwards_market_filter(monkeypatch):
+    calls = []
+
+    async def fake_get_bars(symbol, range_="1y"):
+        return [{"t": "2026-01-01", "o": 1, "h": 1, "l": 1, "c": 1}] * 2
+
+    def fake_run_backtest(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"ok": True}
+
+    monkeypatch.setattr(marketdata, "get_bars", fake_get_bars)
+    monkeypatch.setattr(trading.backtest, "run_backtest", fake_run_backtest)
+
+    result = asyncio.run(trading.run_backtest(
+        "sma_cross", {"fast": 20, "slow": 50}, ["aapl"], "2y", False, 0.3, True, "qqq", 150,
+    ))
+
+    assert result == {"ok": True}
+    args, kwargs = calls[0]
+    assert list(args[0]) == ["AAPL"]
+    assert kwargs["market_filter"] is True
+    assert kwargs["market_symbol"] == "QQQ" and kwargs["market_sma"] == 150
+    assert len(kwargs["market_bars"]) == 2
+
+    with pytest.raises(ValueError, match="US stock or ETF"):
+        asyncio.run(trading.run_backtest(
+            "sma_cross", {}, ["AAPL"], "2y", False, 0.3, True, "BTC-USD", 200,
+        ))
+
+    with pytest.raises(ValueError, match="Market filter SMA"):
+        asyncio.run(trading.run_backtest(
+            "sma_cross", {}, ["AAPL"], "2y", False, 0.3, True, "SPY", 5,
+        ))
 

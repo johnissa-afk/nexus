@@ -26,6 +26,54 @@ MIN_COST_ROUND_TRIP = 0.30  # percent
 MIN_TRADES = 100
 MIN_WINDOW_DAYS = 270
 MIN_SENSITIVITY = 6  # of 9 neighbouring parameter sets must stay profitable
+MARKET_SMA_MIN, MARKET_SMA_MAX = 20, 400
+
+
+def clean_market_sma(value) -> int:
+    try:
+        days = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("Market filter SMA must be a whole number between 20 and 400.") from None
+
+    if not MARKET_SMA_MIN <= days <= MARKET_SMA_MAX:
+        raise ValueError("Market filter SMA must be between 20 and 400.")
+
+    return days
+
+
+def market_risk_on(bars: list[dict], market_bars: list[dict], period: int) -> list[bool]:
+    """Whether the market was risk-on at each bar's close: close > its N-day SMA.
+
+    The market value is aligned by date using the latest market bar on or before
+    each bar's date, so a missing bar never borrows a future close.
+    """
+    closes = [bar["c"] for bar in market_bars]
+    averages = sma(closes, period)
+    out: list[bool] = []
+    index = -1
+
+    for bar in bars:
+        while index + 1 < len(market_bars) and market_bars[index + 1]["t"] <= bar["t"]:
+            index += 1
+
+        out.append(index >= 0 and averages[index] is not None and market_bars[index]["c"] > averages[index])
+
+    return out
+
+
+def market_regime(market_bars: list[dict], period: int) -> dict | None:
+    """Latest risk-on/risk-off reading, or None when there is not enough history."""
+    closes = [bar["c"] for bar in market_bars]
+    averages = sma(closes, period)
+
+    if not closes or averages[-1] is None:
+        return None
+
+    return {
+        "close": round(closes[-1], 2),
+        "average": round(averages[-1], 2),
+        "risk_on": closes[-1] > averages[-1],
+    }
 
 
 def clean_params(strategy: str, params: dict | None) -> dict:
@@ -106,10 +154,29 @@ def current_target(strategy: str, params: dict, closes: list[float], allow_short
     return targets(strategy, params, closes, allow_short)[-1] if closes else 0
 
 
-def simulate(bars: list[dict], strategy: str, params: dict, allow_short: bool, cost_side: float) -> dict:
+def _filter_longs(desired: list[int], long_ok: list[bool] | None) -> list[int]:
+    """Blocks NEW long entries when the market filter is risk-off.
+
+    Existing longs (previous effective target == 1) stay invested until the
+    strategy's own signal exits them. Short entries are not gated here.
+    """
+    if long_ok is None:
+        return desired
+
+    out: list[int] = []
+
+    for index, target in enumerate(desired):
+        previous = out[-1] if out else 0
+        out.append(0 if target == 1 and previous != 1 and not long_ok[index] else target)
+
+    return out
+
+
+def simulate(bars: list[dict], strategy: str, params: dict, allow_short: bool, cost_side: float,
+             long_ok: list[bool] | None = None) -> dict:
     """Returns per-bar returns and closed trades for one symbol."""
     closes = [bar["c"] for bar in bars]
-    desired = targets(strategy, params, closes, allow_short)
+    desired = _filter_longs(targets(strategy, params, closes, allow_short), long_ok)
     returns = [0.0] * len(bars)
     trades: list[dict] = []
     trade_factor = 1.0
@@ -153,7 +220,8 @@ def simulate(bars: list[dict], strategy: str, params: dict, allow_short: bool, c
 
 def simulate_managed(bars: list[dict], strategy: str, params: dict, allow_short: bool, cost_side: float,
                      atr_mult: float = 2.0, reward_risk: float = 2.0,
-                     risk_pct: float = 1.0, max_position_pct: float = 10.0) -> dict:
+                     risk_pct: float = 1.0, max_position_pct: float = 10.0,
+                     long_ok: list[bool] | None = None) -> dict:
     """Mirrors the live auto-trader: ATR stop, reward:risk target, risk-based sizing.
 
     - Decision at bar i uses data through bar i-1; entry at bar i's open.
@@ -162,6 +230,8 @@ def simulate_managed(bars: list[dict], strategy: str, params: dict, allow_short:
     - Like the live bot, one action per symbol per bar: an exit on a bar is not
       followed by a re-entry until the next bar.
     - Position size = risk_pct of equity over the stop distance, capped at max_position_pct.
+    - long_ok optionally blocks new long entries while the market filter is risk-off;
+      existing longs are left to the strategy signal, stops, and targets.
     - Returns are on total equity; trade 'ret' is the equity impact of that trade.
     """
     n = len(bars)
@@ -232,7 +302,8 @@ def simulate_managed(bars: list[dict], strategy: str, params: dict, allow_short:
                     pos["tf"] *= move
                     pos["ref"] = c
 
-        if pos is None and not acted and desired[i - 1] != 0 and atrs[i - 1]:
+        if (pos is None and not acted and desired[i - 1] != 0 and atrs[i - 1]
+                and not (desired[i - 1] > 0 and long_ok is not None and not long_ok[i - 1])):
             side = desired[i - 1]
             distance = atr_mult * atrs[i - 1]
             frac = min(risk_pct / 100 / (distance / o), max_position_pct / 100) if distance > 0 else 0.0
@@ -331,26 +402,41 @@ def run_backtest(
     reward_risk: float = 2.0,
     risk_pct: float = 1.0,
     max_position_pct: float = 10.0,
+    market_filter: bool = False,
+    market_symbol: str = "SPY",
+    market_sma: int = 200,
+    market_bars: list[dict] | None = None,
 ) -> dict:
     params = clean_params(strategy, params)
     cost_side = max(0.0, cost_round_trip_pct) / 100 / 2
+
+    if market_filter:
+        market_sma = clean_market_sma(market_sma)
+
+        if not market_bars or len(market_bars) < 2:
+            raise ValueError("Market filter needs daily price history for its market symbol.")
+
     if managed:
-        def sim(bars, prm, short, cost):
-            return simulate_managed(bars, strategy, prm, short, cost, atr_mult, reward_risk, risk_pct, max_position_pct)
+        def sim(bars, prm, short, cost, long_ok=None):
+            return simulate_managed(bars, strategy, prm, short, cost, atr_mult, reward_risk, risk_pct,
+                                    max_position_pct, long_ok=long_ok)
     else:
-        def sim(bars, prm, short, cost):
-            return simulate(bars, strategy, prm, short, cost)
+        def sim(bars, prm, short, cost, long_ok=None):
+            return simulate(bars, strategy, prm, short, cost, long_ok=long_ok)
 
     per_symbol, base_results, stress_results, splits = [], [], [], []
+    filters: dict[str, list[bool] | None] = {}
     window_days = 0
 
     for symbol, bars in series.items():
         if len(bars) < 120:
             raise ValueError(f"{symbol}: need at least 120 daily bars (got {len(bars)}).")
 
+        long_ok = market_risk_on(bars, market_bars, market_sma) if market_filter else None
+        filters[symbol] = long_ok
         split = int(len(bars) * (1 - OOS_FRACTION))
-        base = sim(bars, params, allow_short, cost_side)
-        stress = sim(bars, params, allow_short, cost_side * 2)
+        base = sim(bars, params, allow_short, cost_side, long_ok)
+        stress = sim(bars, params, allow_short, cost_side * 2, long_ok)
         ins, oos = _split(base, split)
         window_days = max(window_days, len(bars))
         hold = bars[-1]["c"] / bars[split]["c"] - 1
@@ -391,7 +477,8 @@ def run_backtest(
     sensitivity = 0
 
     for neighbour in _neighbours(strategy, params):
-        results = [sim(bars, neighbour, allow_short, cost_side) for bars in series.values()]
+        results = [sim(bars, neighbour, allow_short, cost_side, filters[symbol])
+                   for symbol, bars in series.items()]
 
         if pooled(results, "oos") > 1.0:
             sensitivity += 1
@@ -430,6 +517,9 @@ def run_backtest(
         "params": params,
         "allow_short": allow_short,
         "managed": managed,
+        "market_filter": market_filter,
+        "market_symbol": market_symbol if market_filter else None,
+        "market_sma": market_sma if market_filter else None,
         "cost_round_trip_pct": cost_round_trip_pct,
         "verdict": verdict,
         "reason": reason,
@@ -439,5 +529,7 @@ def run_backtest(
                    "pf_out_of_sample_2x_cost": round(pf_stress, 2), "trades": total_trades},
         "note": ("Matches the live auto-trader: ATR stop, reward:risk target and risk-based sizing. " if managed
                  else "Unmanaged: always fully invested, no stops or targets (not what the live bot trades). ")
+                + (f"Market filter ON: new longs only while {market_symbol} closed above its {market_sma}-day SMA; "
+                   "existing longs are not exited by the filter. " if market_filter else "")
                 + "Signals trade at the next bar's open. Past performance does not predict future results.",
     }

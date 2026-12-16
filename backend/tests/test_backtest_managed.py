@@ -1,6 +1,8 @@
 """Mechanics of the managed backtest (ATR stop, target, risk sizing) on hand-built bars."""
 
 import math
+import random
+from datetime import date, timedelta
 
 import pytest
 
@@ -12,6 +14,25 @@ def bar(o, h, l, c):
 
 
 CALM = bar(100, 101, 99, 100)
+
+
+def dated(bars, start=0):
+    return [{**b, "t": (date(2026, 1, 1) + timedelta(days=start + i)).isoformat()}
+            for i, b in enumerate(bars)]
+
+
+def random_bars(seed=3, n=400):
+    rng = random.Random(seed)
+    price, bars = 100.0, []
+
+    for i in range(n):
+        o = price * (1 + rng.gauss(0, 0.003))
+        c = o * (1 + rng.gauss(0.0005, 0.012))
+        bars.append({"t": (date(2024, 1, 1) + timedelta(days=i)).isoformat(),
+                     "o": o, "h": max(o, c) * 1.004, "l": min(o, c) * 0.996, "c": c})
+        price = c
+
+    return bars
 
 
 @pytest.fixture
@@ -130,3 +151,90 @@ def test_trend_params_validated_and_kept_in_neighbours():
         backtest.clean_params("sma_trend", {"trend": 5})
 
     assert all(n["trend"] == 200 for n in backtest._neighbours("sma_trend", {"fast": 20, "slow": 50, "trend": 200}))
+
+
+def test_market_risk_on_uses_latest_bar_on_or_before_each_date():
+    market = dated([bar(v, v, v, v) for v in [10, 10, 10, 11, 12, 9]])
+    days = dated([CALM] * 5)
+    symbol = [days[0], days[1], days[3], days[4]]  # market day 2 is missing on purpose
+
+    risk_on = backtest.market_risk_on(symbol, market, 3)
+
+    # Days 0/1 have no SMA; day 3 is 11 > 10.33; day 4 is 12 > 11.
+    assert risk_on == [False, False, True, True]
+    # Future market bars never change an earlier reading.
+    assert backtest.market_risk_on(symbol[:2], market, 3) == [False, False]
+    assert backtest.market_risk_on(symbol, market[:5], 3) == risk_on
+
+
+def test_market_filter_blocks_new_longs_but_keeps_existing_long(monkeypatch):
+    monkeypatch.setattr(backtest, "targets", lambda strategy, params, closes, short: [1] * len(closes))
+    monkeypatch.setattr(backtest, "atr_series", lambda bars: [2.0] * len(bars))
+    bars = dated([CALM] * 8)
+    market = dated([bar(v, v, v, v) for v in [10, 10, 10, 11, 12, 13, 9, 8]])
+    long_ok = backtest.market_risk_on(bars, market, 3)
+    assert long_ok == [False, False, False, True, True, True, False, False]
+
+    result = backtest.simulate_managed(bars, "sma_cross", {}, False, 0.0, max_position_pct=100.0, long_ok=long_ok)
+
+    # Signal on day 3 (risk-on) enters at day 4's open. Risk turns off on day 6, but the
+    # existing long is not exited by the filter; it runs to the end of the test.
+    assert [t["entry_i"] for t in result["trades"]] == [4]
+    assert result["trades"][0]["reason"] == "end"
+
+
+def test_market_filter_blocks_reentry_after_stop_while_risk_off(monkeypatch):
+    monkeypatch.setattr(backtest, "targets", lambda strategy, params, closes, short: [1] * len(closes))
+    monkeypatch.setattr(backtest, "atr_series", lambda bars: [2.0] * len(bars))
+    bars = dated([CALM, CALM, bar(100, 101, 95, 97), CALM, CALM])
+
+    unfiltered = backtest.simulate_managed(bars, "sma_cross", {}, False, 0.0, max_position_pct=100.0)
+    filtered = backtest.simulate_managed(bars, "sma_cross", {}, False, 0.0, max_position_pct=100.0,
+                                         long_ok=[True, False, False, False, False])
+
+    assert [t["entry_i"] for t in unfiltered["trades"]] == [1, 3]
+    assert [t["entry_i"] for t in filtered["trades"]] == [1]
+    assert filtered["trades"][0]["reason"] == "stop"
+
+
+def test_unmanaged_simulate_also_respects_market_filter(monkeypatch):
+    monkeypatch.setattr(backtest, "targets", lambda strategy, params, closes, short: [1] * len(closes))
+    bars = dated([CALM] * 6)
+
+    unfiltered = backtest.simulate(bars, "sma_cross", {}, False, 0.0)
+    filtered = backtest.simulate(bars, "sma_cross", {}, False, 0.0,
+                                 long_ok=[False, False, True, True, True, True])
+
+    assert [t["entry_i"] for t in unfiltered["trades"]] == [1]
+    assert [t["entry_i"] for t in filtered["trades"]] == [3]
+
+
+def test_run_backtest_market_filter_can_block_every_entry():
+    bars = random_bars(seed=3, n=400)
+    flat_market = [{"t": b["t"], "c": 100.0} for b in bars]
+
+    plain = backtest.run_backtest({"A": bars}, "sma_cross", managed=True)
+    filtered = backtest.run_backtest({"A": bars}, "sma_cross", managed=True, market_filter=True,
+                                     market_symbol="SPY", market_sma=200, market_bars=flat_market)
+
+    assert plain["pooled"]["trades"] > 0
+    assert plain["market_filter"] is False and plain["market_symbol"] is None
+    assert filtered["pooled"]["trades"] == 0
+    assert all(row["in_sample"]["trades"] == 0 and row["out_of_sample"]["trades"] == 0
+               for row in filtered["symbols"])
+    assert filtered["market_filter"] is True
+    assert filtered["market_symbol"] == "SPY" and filtered["market_sma"] == 200
+    assert "Market filter ON" in filtered["note"]
+
+
+def test_run_backtest_market_filter_validates_sma_and_history():
+    bars = random_bars(seed=5, n=130)
+
+    with pytest.raises(ValueError, match="Market filter SMA"):
+        backtest.run_backtest({"A": bars}, "sma_cross", market_filter=True, market_bars=bars, market_sma=5)
+
+    with pytest.raises(ValueError, match="daily price history"):
+        backtest.run_backtest({"A": bars}, "sma_cross", market_filter=True, market_bars=None)
+
+    disabled = backtest.run_backtest({"A": bars}, "sma_cross", market_filter=False, market_sma=5, market_bars=None)
+    assert disabled["market_filter"] is False and disabled["market_sma"] is None

@@ -15,6 +15,7 @@ const AUTO_PARAM_DEFAULTS = {
   sma_trend: { fast: 20, slow: 50, trend: 200 },
   rsi_reversion: { period: 14, low: 30, high: 70 }
 }
+const AUTO_MARKET_DEFAULTS = { market_filter: false, market_symbol: 'SPY', market_sma: 200 }
 const MODE_LABEL = { sim: 'SIMULATOR', alpaca_paper: 'ALPACA PAPER', alpaca_live: 'LIVE · REAL MONEY' }
 const COIN_TICKERS = ['BTC', 'ETH', 'XRP', 'DOGE', 'SOL', 'ADA', 'LTC', 'BNB', 'DOT', 'AVAX', 'SHIB', 'MATIC', 'LINK', 'TRX']
 const COIN_TYPOS = { DODGE: 'DOGE' }
@@ -638,7 +639,7 @@ function Auto({ status, run, refresh }) {
 
   useEffect(() => {
     if (auto?.config && !config) {
-      setConfig(auto.config)
+      setConfig({ ...AUTO_MARKET_DEFAULTS, ...auto.config })
       setSymbols(auto.config.symbols.join(', '))
     }
   }, [auto, config])
@@ -656,7 +657,8 @@ function Auto({ status, run, refresh }) {
     return run(() => put('/api/trading/auto/config', {
       strategy: config.strategy, params: config.params, allow_short: config.allow_short,
       symbols: symbols.split(/[ ,]+/).filter(Boolean), atr_mult: Number(config.atr_mult),
-      reward_risk: Number(config.reward_risk)
+      reward_risk: Number(config.reward_risk), market_filter: Boolean(config.market_filter),
+      market_symbol: config.market_symbol, market_sma: Number(config.market_sma)
     }), 'Auto-trader configuration saved.')
   }
 
@@ -707,6 +709,26 @@ function Auto({ status, run, refresh }) {
               onChange={e => setConfig(prev => ({ ...prev, allow_short: e.target.checked }))} />
             <span><b>Allow shorts</b><small>Also needs shorting enabled in RISK &amp; MODE.</small></span>
           </label>
+          <label className="authorize">
+            <input type="checkbox" checked={Boolean(config.market_filter)} disabled={enabled}
+              onChange={e => setConfig(prev => ({ ...prev, market_filter: e.target.checked }))} />
+            <span>
+              <b>Market filter</b>
+              <small>Block new longs while the market closes at or below its SMA. Existing longs are not exited; missing market data blocks new longs.</small>
+            </span>
+          </label>
+          {config.market_filter && (
+            <>
+              <Field label="MARKET SYMBOL">
+                <input value={config.market_symbol ?? 'SPY'} disabled={enabled}
+                  onChange={e => setConfig(prev => ({ ...prev, market_symbol: e.target.value }))} spellCheck="false" />
+              </Field>
+              <Field label="MARKET SMA">
+                <input value={config.market_sma ?? 200} disabled={enabled}
+                  onChange={e => setConfig(prev => ({ ...prev, market_sma: e.target.value }))} inputMode="numeric" />
+              </Field>
+            </>
+          )}
         </div>
 
         <div className="tr-actions">
@@ -717,7 +739,8 @@ function Auto({ status, run, refresh }) {
         <p className="muted tr-note">
           Checks once a minute during market hours (after 9:45 New York), acts on completed daily bars, and takes at most one
           action per symbol per day. Every order goes through the same risk limits and needs a stop. It manages the symbols
-          listed here, so do not trade them by hand. It turns itself off when the kill switch engages, the mode changes,
+          listed here, so do not trade them by hand. The market filter, when on, blocks new longs in a risk-off market
+          and shows why in the dry run and log. It turns itself off when the kill switch engages, the mode changes,
           or the server restarts. Run a backtest first; it is not evidence of future results.
         </p>
 
@@ -756,7 +779,7 @@ function Auto({ status, run, refresh }) {
             rows={plans.map(p => ({ ...p, key: p.symbol }))}
             columns={[
               { label: 'SYMBOL', w: '.8fr', render: p => <b>{p.symbol}</b> },
-              { label: 'ACTION', w: '1fr', cls: p => (p.action === 'error' ? 'red' : ''), render: p => p.action },
+              { label: 'ACTION', w: '1fr', cls: p => (p.action === 'error' ? 'red' : p.action === 'blocked' ? 'amber' : ''), render: p => p.action },
               { label: 'WHY', w: '2fr', render: p => p.reason }
             ]}
           />
@@ -772,7 +795,7 @@ function Auto({ status, run, refresh }) {
           columns={[
             { label: 'DAY', w: '.9fr', render: l => l.day },
             { label: 'SYMBOL', w: '.7fr', render: l => l.symbol },
-            { label: 'ACTION', w: '.8fr', cls: l => (['error', 'rejected'].includes(l.action) ? 'red' : ''), render: l => l.action },
+            { label: 'ACTION', w: '.8fr', cls: l => (['error', 'rejected'].includes(l.action) ? 'red' : l.action === 'blocked' ? 'amber' : ''), render: l => l.action },
             { label: 'DETAIL', w: '2fr', render: l => l.detail }
           ]}
         />
@@ -785,7 +808,8 @@ function Auto({ status, run, refresh }) {
 
 function Backtest() {
   const [form, setForm] = useState({ strategy: 'sma_cross', fast: 20, slow: 50, trend: 200, period: 14, low: 30, high: 70,
-    symbols: 'SPY, AAPL, MSFT, QQQ', range: '5y', allow_short: false, cost_pct: 0.3 })
+    symbols: 'SPY, AAPL, MSFT, QQQ', range: '5y', allow_short: false, cost_pct: 0.3,
+    market_filter: false, market_symbol: 'SPY', market_sma: 200 })
   const [result, setResult] = useState(null)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -803,7 +827,9 @@ function Backtest() {
     try {
       setResult(await post('/api/trading/backtest', {
         strategy: form.strategy, params, symbols: form.symbols.split(/[ ,]+/).filter(Boolean).map(s => s.toUpperCase()),
-        range: form.range, allow_short: form.allow_short, cost_pct: Number(form.cost_pct)
+        range: form.range, allow_short: form.allow_short, cost_pct: Number(form.cost_pct),
+        market_filter: form.market_filter, market_symbol: form.market_symbol.trim().toUpperCase(),
+        market_sma: Number(form.market_sma)
       }))
     } catch (err) {
       setError(err.message)
@@ -859,6 +885,23 @@ function Backtest() {
             <input type="checkbox" checked={form.allow_short} onChange={e => set('allow_short', e.target.checked)} />
             <span><b>Allow shorts</b></span>
           </label>
+          <label className="authorize">
+            <input type="checkbox" checked={form.market_filter} onChange={e => set('market_filter', e.target.checked)} />
+            <span>
+              <b>Market filter</b>
+              <small>New longs only while this symbol closes above its SMA. Existing longs are not exited by the filter.</small>
+            </span>
+          </label>
+          {form.market_filter && (
+            <>
+              <Field label="MARKET SYMBOL">
+                <input value={form.market_symbol} onChange={e => set('market_symbol', e.target.value)} spellCheck="false" />
+              </Field>
+              <Field label="MARKET SMA">
+                <input value={form.market_sma} onChange={e => set('market_sma', e.target.value)} inputMode="numeric" />
+              </Field>
+            </>
+          )}
         </div>
         <div className="tr-actions">
           <button type="button" className="ghost-btn" onClick={go} disabled={busy}>
