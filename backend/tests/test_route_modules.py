@@ -4,7 +4,8 @@ import asyncio
 
 import httpx
 
-from app import main, notifications
+from app import alerts, main, notifications
+from app.routers import alerts as alert_routes
 from app.routers import backup, health
 from app.routers import notifications as notification_routes
 
@@ -21,6 +22,14 @@ NOTIFICATION_PATHS = {
     ("PUT", "/api/notifications/settings"),
     ("POST", "/api/notifications/test"),
     ("DELETE", "/api/notifications"),
+}
+
+ALERT_PATHS = {
+    ("GET", "/api/alerts/rules"),
+    ("POST", "/api/alerts/rules"),
+    ("PATCH", "/api/alerts/rules/{rule_id}"),
+    ("DELETE", "/api/alerts/rules/{rule_id}"),
+    ("GET", "/api/alerts/events"),
 }
 
 
@@ -50,12 +59,16 @@ def test_notification_router_owns_notification_endpoints():
     assert _route_methods(notification_routes.router) == NOTIFICATION_PATHS
 
 
+def test_alert_router_owns_alert_endpoints():
+    assert _route_methods(alert_routes.router) == ALERT_PATHS
+
+
 def test_app_mounts_each_split_route():
     paths = main.app.openapi()["paths"]
 
     assert set(paths["/api/health"]) == {"get"}
 
-    for method, path in BACKUP_PATHS | NOTIFICATION_PATHS:
+    for method, path in BACKUP_PATHS | NOTIFICATION_PATHS | ALERT_PATHS:
         assert method.lower() in paths[path]
 
 
@@ -120,3 +133,49 @@ def test_notification_routes_are_reachable_through_the_app(monkeypatch):
     assert calls[0][0][0] == "NEXUS test notification"
     assert cleared.status_code == 200
     assert "cleared" in cleared.json()
+
+
+def test_alert_routes_are_reachable_through_the_app(monkeypatch):
+    monkeypatch.setattr(main.auth, "ENABLED", False)
+    alerts.init_db()
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
+
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as client:
+            listed = await client.get("/api/alerts/rules")
+            created = await client.post(
+                "/api/alerts/rules",
+                json={
+                    "name": "Route CPU rule",
+                    "metric": "cpu_percent",
+                    "operator": ">",
+                    "threshold": 90,
+                    "duration_seconds": 0,
+                    "action": "notify",
+                    "enabled": True,
+                    "cooldown_seconds": 60,
+                },
+            )
+            rule_id = created.json()["rule"]["id"]
+            updated = await client.patch(
+                f"/api/alerts/rules/{rule_id}", json={"threshold": 95}
+            )
+            events = await client.get("/api/alerts/events?limit=5")
+            deleted = await client.delete(f"/api/alerts/rules/{rule_id}")
+            return listed, created, updated, events, deleted
+
+    listed, created, updated, events, deleted = asyncio.run(scenario())
+
+    assert listed.status_code == 200
+    assert set(listed.json()) == {"rules"}
+    assert created.status_code == 201
+    assert created.json()["rule"]["name"] == "Route CPU rule"
+    assert updated.status_code == 200
+    assert updated.json()["rule"]["threshold"] == 95
+    assert events.status_code == 200
+    assert set(events.json()) == {"events"}
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] is True

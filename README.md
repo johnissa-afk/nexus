@@ -519,6 +519,7 @@ NEXUS/
         health.py        service health route
         backup.py        backup status, verify, create, download, restore routes
         notifications.py notification history, settings, test, clear routes
+        alerts.py        alert rule CRUD and event history routes
       db.py              SQLite helpers and database snapshots
       notifications.py   best-effort Windows toast alerts
       alerts.py          shared threshold/event rule engine
