@@ -511,7 +511,13 @@ See `.env.example` for the complete list.
 NEXUS/
   backend/
     app/
-      main.py            API routes, chat providers, scheduler wiring
+      main.py            app setup, middleware, chat providers, scheduler wiring,
+                         and the remaining API routes
+      meta.py            app name and version shared with the health route
+      runtime.py         process-local running-job state and restore lock
+      routers/
+        health.py        service health route
+        backup.py        backup status, verify, create, download, restore routes
       db.py              SQLite helpers and database snapshots
       notifications.py   best-effort Windows toast alerts
       alerts.py          shared threshold/event rule engine

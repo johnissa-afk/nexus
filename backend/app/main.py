@@ -3,8 +3,6 @@ import ipaddress
 import json
 import logging
 import os
-import sqlite3
-import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -20,21 +18,20 @@ from urllib.parse import urlsplit
 load_dotenv()
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
-from starlette.background import BackgroundTask
 
 from . import (
     alerts, auth, automations, db, jarvis_actions, marketdata, monitor,
-    notifications, oui, providers, qa, security, settings, trading, trends,
+    notifications, oui, providers, qa, runtime, security, settings, trading, trends,
 )
+from .meta import APP_NAME, APP_VERSION
+from .routers import backup as backup_routes
+from .routers import health as health_routes
 
 logger = logging.getLogger("nexus")
-
-APP_NAME = os.getenv("APP_NAME", "NEXUS")
-APP_VERSION = "0.11.0"
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
@@ -108,9 +105,7 @@ SYSTEM_PROMPT = os.getenv(
     "JARVIS_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT
 ).strip()
 
-_running_jobs: set[str] = set()
 _job_tasks: set[asyncio.Task] = set()
-_restore_lock = asyncio.Lock()
 
 
 def _format_monitor_report(snapshot: dict) -> str:
@@ -350,17 +345,17 @@ async def _run_authorized_job(job: dict, trigger: str) -> dict | None:
     """Run a job once with the shared in-flight guard."""
     automation_id = job["id"]
 
-    if automation_id in _running_jobs:
+    if automation_id in runtime.running_jobs:
         raise HTTPException(409, "Automation is already running.")
 
-    _running_jobs.add(automation_id)
+    runtime.running_jobs.add(automation_id)
 
     try:
         return await _execute_job(job, trigger)
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
     finally:
-        _running_jobs.discard(automation_id)
+        runtime.running_jobs.discard(automation_id)
 
 
 async def _execute_job(job: dict, trigger: str, chain: tuple[str, ...] = ()) -> dict | None:
@@ -451,7 +446,7 @@ async def _execute_job(job: dict, trigger: str, chain: tuple[str, ...] = ()) -> 
             logger.warning(
                 "Automation '%s': chain to %s skipped (loop)", job.get("name"), next_id
             )
-        elif next_id in _running_jobs:
+        elif next_id in runtime.running_jobs:
             logger.info(
                 "Automation '%s': chained job %s is already running",
                 job.get("name"),
@@ -469,14 +464,14 @@ async def _execute_job(job: dict, trigger: str, chain: tuple[str, ...] = ()) -> 
                     next_id,
                 )
             else:
-                _running_jobs.add(next_id)
+                runtime.running_jobs.add(next_id)
 
                 try:
                     await _execute_job(
                         next_job, "chain", (*chain, job["id"])
                     )
                 finally:
-                    _running_jobs.discard(next_id)
+                    runtime.running_jobs.discard(next_id)
 
     return run
 
@@ -487,7 +482,7 @@ async def _run_scheduled(job: dict) -> None:
     except ValueError as error:
         logger.info("Automation '%s' skipped: %s", job.get("name"), error)
     finally:
-        _running_jobs.discard(job["id"])
+        runtime.running_jobs.discard(job["id"])
 
 
 async def _run_retry(job: dict) -> None:
@@ -496,7 +491,7 @@ async def _run_retry(job: dict) -> None:
     except ValueError as error:
         logger.info("Automation '%s' retry skipped: %s", job.get("name"), error)
     finally:
-        _running_jobs.discard(job["id"])
+        runtime.running_jobs.discard(job["id"])
 
 
 async def _automation_worker() -> None:
@@ -508,10 +503,10 @@ async def _automation_worker() -> None:
                 )
 
                 for job in due:
-                    if job["id"] in _running_jobs:
+                    if job["id"] in runtime.running_jobs:
                         continue
 
-                    _running_jobs.add(job["id"])
+                    runtime.running_jobs.add(job["id"])
                     task = asyncio.create_task(_run_scheduled(job))
                     _job_tasks.add(task)
                     task.add_done_callback(_job_tasks.discard)
@@ -523,10 +518,10 @@ async def _automation_worker() -> None:
                 )
 
                 for job in retries:
-                    if job["id"] in _running_jobs:
+                    if job["id"] in runtime.running_jobs:
                         continue
 
-                    _running_jobs.add(job["id"])
+                    runtime.running_jobs.add(job["id"])
                     task = asyncio.create_task(_run_retry(job))
                     _job_tasks.add(task)
                     task.add_done_callback(_job_tasks.discard)
@@ -609,15 +604,15 @@ async def _run_alert_automation(automation_id: str) -> str:
         raise ValueError("Alert automation was not found.")
     if not job["authorized"]:
         raise ValueError("Alert automation is not authorized.")
-    if automation_id in _running_jobs:
+    if automation_id in runtime.running_jobs:
         raise ValueError("Alert automation is already running.")
 
-    _running_jobs.add(automation_id)
+    runtime.running_jobs.add(automation_id)
 
     try:
         run = await _execute_job(job, "alert")
     finally:
-        _running_jobs.discard(automation_id)
+        runtime.running_jobs.discard(automation_id)
 
     return f"{job['name']}: {run['status'] if run else 'finished'}"
 
@@ -1332,11 +1327,6 @@ class DeviceUpdate(BaseModel):
     tags: list[str] | None = Field(default=None, max_length=8)
 
 
-class BackupRestore(BaseModel):
-    filename: str = Field(min_length=1, max_length=200)
-    confirm: str = Field(max_length=40)
-
-
 class NotificationSettingsBody(BaseModel):
     master: bool | None = None
     automation: bool | None = None
@@ -1361,10 +1351,6 @@ class SettingsImportBody(BaseModel):
     settings: dict
     include_secrets: bool = False
     confirm: str = Field(default="", max_length=40)
-
-
-class BackupVerifyBody(BaseModel):
-    filename: str | None = Field(default=None, max_length=200)
 
 
 class AlertRuleBody(BaseModel):
@@ -1563,162 +1549,10 @@ def _conversation_payload(
     return conversation
 
 
-@app.get("/api/health")
-async def health():
-    return {
-        "status": "online",
-        "app": APP_NAME,
-        "version": APP_VERSION
-    }
+# ------------------------------------------------------ health and backup routes
 
-
-def _remove_file(path: str) -> None:
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-
-
-@app.get("/api/backup")
-async def backup_status():
-    backups = await asyncio.to_thread(db.list_backups)
-
-    return {
-        "backups": backups,
-        "database_size": await asyncio.to_thread(db.database_size),
-        "directory": str(db.BACKUP_DIR),
-        "keep": db.MAX_LOCAL_BACKUPS,
-        "encryption_enabled": db.BACKUP_ENCRYPTION,
-    }
-
-
-@app.post("/api/backup/verify")
-async def verify_backup(request: BackupVerifyBody):
-    try:
-        if request.filename:
-            result = await asyncio.to_thread(db.verify_backup, request.filename)
-        else:
-            result = await asyncio.to_thread(db.verify_latest_backup)
-    except FileNotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    except (OSError, sqlite3.Error) as exc:
-        raise HTTPException(500, f"Could not verify the backup: {exc}") from exc
-
-    await asyncio.to_thread(
-        notifications.notify,
-        "Backup verified",
-        f"{result['name']} passed integrity and restore checks.",
-        "system",
-    )
-    return result
-
-
-@app.post("/api/backup", status_code=201)
-async def create_backup():
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    destination = db.BACKUP_DIR / f"nexus-{stamp}-{uuid.uuid4().hex[:6]}.db"
-
-    try:
-        result = await asyncio.to_thread(db.backup_database, destination)
-    except OSError as exc:
-        raise HTTPException(500, f"Could not create the backup: {exc}") from exc
-
-    await asyncio.to_thread(db.prune_backups)
-    return result
-
-
-@app.get("/api/backup/database")
-async def download_database():
-    handle, path = tempfile.mkstemp(prefix="nexus-download-", suffix=".db")
-    os.close(handle)
-
-    try:
-        await asyncio.to_thread(db.backup_database, path)
-    except OSError as exc:
-        _remove_file(path)
-        raise HTTPException(500, f"Could not build the snapshot: {exc}") from exc
-
-    return FileResponse(
-        path,
-        media_type="application/vnd.sqlite3",
-        filename=f"nexus-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.db",
-        background=BackgroundTask(_remove_file, path),
-    )
-
-
-@app.post("/api/backup/restore")
-async def restore_backup(request: BackupRestore):
-    if request.confirm.strip().upper() != "RESTORE":
-        raise HTTPException(400, 'Type "RESTORE" to confirm.')
-
-    if _restore_lock.locked():
-        raise HTTPException(409, "A restore is already running.")
-
-    async with _restore_lock:
-        if trading.auto_state()["enabled"]:
-            raise HTTPException(
-                409, "Turn off auto-trading before restoring a backup."
-            )
-
-        if _running_jobs:
-            raise HTTPException(
-                409, "Wait for running automations to finish before restoring."
-            )
-
-        if await asyncio.to_thread(automations.has_running_runs):
-            raise HTTPException(
-                409,
-                "An automation run is still marked running; wait for it to "
-                "finish before restoring.",
-            )
-
-        if security.scan_lock.locked():
-            raise HTTPException(
-                409, "Wait for the current security scan to finish before restoring."
-            )
-
-        if qa.scan_running():
-            raise HTTPException(
-                409, "Wait for the current QA scan to finish before restoring."
-            )
-
-        try:
-            result = await asyncio.to_thread(db.restore_database, request.filename)
-        except FileNotFoundError as exc:
-            raise HTTPException(404, str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        except (OSError, sqlite3.Error) as exc:
-            raise HTTPException(500, f"Could not restore the backup: {exc}") from exc
-
-        # Re-apply migrations, then reset in-memory module state to the restored data.
-        for module in (
-            db, auth, automations, notifications, security, trading, qa,
-            alerts, trends,
-        ):
-            await asyncio.to_thread(module.init_db)
-
-        # A restore must never silently disarm the kill switch. A snapshot taken
-        # before it was engaged would otherwise bring the old state back.
-        await asyncio.to_thread(
-            trading.engage_kill,
-            "Database restored. Verify open positions and risk limits before releasing.",
-        )
-        result["kill_engaged"] = True
-
-        await asyncio.to_thread(
-            notifications.notify,
-            "Database restored",
-            f"Restored {result['restored']}. Safety copy: "
-            f"{result['pre_restore']['name']}. Auto-trading is off and the "
-            "kill switch is engaged.",
-            "system",
-            "warning",
-        )
-
-        return result
+app.include_router(health_routes.router)
+app.include_router(backup_routes.router)
 
 
 # ----------------------------------------------------------- notifications
@@ -1949,15 +1783,15 @@ async def _execute_jarvis_action(preview: dict) -> dict:
             raise HTTPException(404, "Automation not found.")
         if not job["authorized"]:
             raise HTTPException(403, "Automation is not authorized.")
-        if automation_id in _running_jobs:
+        if automation_id in runtime.running_jobs:
             raise HTTPException(409, "Automation is already running.")
 
-        _running_jobs.add(automation_id)
+        runtime.running_jobs.add(automation_id)
 
         try:
             run = await _execute_job(job, "jarvis")
         finally:
-            _running_jobs.discard(automation_id)
+            runtime.running_jobs.discard(automation_id)
 
         output = (run or {}).get("output") or (
             f"Run finished with status {(run or {}).get('status', 'unknown')}."
@@ -2705,17 +2539,17 @@ async def run_automation(automation_id: str):
     if not job["authorized"]:
         raise HTTPException(403, "Automation is not authorized.")
 
-    if automation_id in _running_jobs:
+    if automation_id in runtime.running_jobs:
         raise HTTPException(409, "Automation is already running.")
 
-    _running_jobs.add(automation_id)
+    runtime.running_jobs.add(automation_id)
 
     try:
         run = await _execute_job(job, "manual")
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
     finally:
-        _running_jobs.discard(automation_id)
+        runtime.running_jobs.discard(automation_id)
 
     return {"run": run}
 

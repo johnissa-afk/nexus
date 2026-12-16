@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from app import automations, db, main, security, trading
+from app import automations, db, runtime, security, trading
+from app.routers import backup as backup_routes
 
 
 def test_restore_rejects_files_outside_the_backup_pattern():
@@ -58,7 +59,7 @@ def test_inspect_database_on_a_non_nexus_file():
 
 
 def _restore_request(name):
-    return main.BackupRestore(filename=name, confirm="RESTORE")
+    return backup_routes.BackupRestore(filename=name, confirm="RESTORE")
 
 
 def test_restore_engages_the_kill_switch():
@@ -71,9 +72,9 @@ def test_restore_engages_the_kill_switch():
     snapshot = db.backup_database(db.BACKUP_DIR / "nexus-kill-0001.db")
     trading.engage_kill("engaged after the snapshot")
 
-    main._restore_lock = asyncio.Lock()
+    runtime.restore_lock = asyncio.Lock()
     result = asyncio.run(
-        main.restore_backup(_restore_request(snapshot["name"]))
+        backup_routes.restore_backup(_restore_request(snapshot["name"]))
     )
 
     assert result["kill_engaged"] is True
@@ -90,10 +91,10 @@ def test_restore_refuses_while_auto_trading_is_enabled(monkeypatch):
         trading, "auto_state", lambda: {"enabled": True, "config": {}}
     )
 
-    main._restore_lock = asyncio.Lock()
+    runtime.restore_lock = asyncio.Lock()
 
-    with pytest.raises(main.HTTPException) as error:
-        asyncio.run(main.restore_backup(_restore_request(snapshot["name"])))
+    with pytest.raises(backup_routes.HTTPException) as error:
+        asyncio.run(backup_routes.restore_backup(_restore_request(snapshot["name"])))
 
     assert error.value.status_code == 409
 
@@ -105,11 +106,11 @@ def test_restore_refuses_while_a_scan_is_running():
     snapshot = db.backup_database(db.BACKUP_DIR / "nexus-scan-0001.db")
 
     async def scenario():
-        main._restore_lock = asyncio.Lock()
+        runtime.restore_lock = asyncio.Lock()
 
         async with security.scan_lock:
-            with pytest.raises(main.HTTPException) as error:
-                await main.restore_backup(_restore_request(snapshot["name"]))
+            with pytest.raises(backup_routes.HTTPException) as error:
+                await backup_routes.restore_backup(_restore_request(snapshot["name"]))
 
         return error.value.status_code
 
