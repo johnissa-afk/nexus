@@ -259,6 +259,29 @@ first-run setup forms, automatic sign-out after the idle window, session listing
 and revocation, the security activity log, and 401 handling in the API wrapper.
 Use `npm run test:watch` while editing components.
 
+### Checks and lint
+
+`backend/requirements-dev.txt` adds Ruff to the test dependencies, and the
+frontend `devDependencies` include ESLint with the React hooks and refresh
+plugins. After installing both sets of dependencies, run the full quality gate
+from the repository root:
+```powershell
+.\scripts\check.ps1
+```
+It runs, in order, backend lint (`ruff check .`), frontend lint (`npm run lint`),
+backend tests, frontend tests, and a production frontend build. Use `-SkipTests`
+or `-SkipBuild` for a faster pass while iterating; `-Python <path>` overrides the
+interpreter if the backend virtual environment is not in `backend\.venv`.
+
+Enable the repository's pre-push hook once per clone:
+```powershell
+git config core.hooksPath .githooks
+```
+The hook at `.githooks/pre-push` runs the same full `scripts/check.ps1` gate and
+blocks the push when a check fails. `.github/workflows/checks.yml` defines the
+same lint, test, and build jobs for GitHub Actions once this repository has a
+remote.
+
 ### Packaging a release
 
 Build a clean zip from the repository root:

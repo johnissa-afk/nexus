@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { confirmAndExecute } from '../JarvisActions'
+import { confirmAndExecute } from '../jarvisConfirm'
 
 function preview(body) {
   return {

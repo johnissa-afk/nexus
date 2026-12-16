@@ -77,16 +77,16 @@ async def get_bars(symbol: str, range_: str = "1y") -> list[dict]:
 
     for index, stamp in enumerate(stamps):
         try:
-            o, h, l, c = (quote[name][index] for name in ("open", "high", "low", "close"))
+            o, h, low, c = (quote[name][index] for name in ("open", "high", "low", "close"))
         except (KeyError, IndexError, TypeError):
             continue
 
-        if None in (o, h, l, c):
+        if None in (o, h, low, c):
             continue
 
         volume = (quote.get("volume") or [0] * len(stamps))[index] or 0
         day = time.strftime("%Y-%m-%d", time.gmtime(stamp))
-        bars.append({"t": day, "o": float(o), "h": float(h), "l": float(l), "c": float(c), "v": int(volume)})
+        bars.append({"t": day, "o": float(o), "h": float(h), "l": float(low), "c": float(c), "v": int(volume)})
 
     if len(bars) < 2:
         raise MarketDataError(f"Not enough price history for {symbol}")
@@ -166,8 +166,8 @@ def rsi(values: list[float], period: int = 14) -> list[float | None]:
     gain /= period
     loss /= period
 
-    def value(g: float, l: float) -> float:
-        return 100.0 if l == 0 else 100 - 100 / (1 + g / l)
+    def value(g: float, loss: float) -> float:
+        return 100.0 if loss == 0 else 100 - 100 / (1 + g / loss)
 
     out[period] = value(gain, loss)
 

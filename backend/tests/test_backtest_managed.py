@@ -9,8 +9,8 @@ import pytest
 from app import backtest
 
 
-def bar(o, h, l, c):
-    return {"t": "x", "o": o, "h": h, "l": l, "c": c}
+def bar(o, h, low, c):
+    return {"t": "x", "o": o, "h": h, "l": low, "c": c}
 
 
 CALM = bar(100, 101, 99, 100)

@@ -13,7 +13,8 @@ import CommandPalette from './CommandPalette'
 import AccountPanel from './AccountPanel'
 import Alerts from './Alerts'
 import SettingsTransfer from './SettingsTransfer'
-import JarvisActions, { confirmAndExecute } from './JarvisActions'
+import JarvisActions from './JarvisActions'
+import { confirmAndExecute } from './jarvisConfirm'
 import Login from './Login'
 import { apiFetch, setUnauthorizedHandler } from './api'
 
@@ -410,6 +411,8 @@ export default function App() {
     checkAuth()
   }, [])
 
+  // Mount-only: subscribing again on every render would churn the 401 handler.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => setUnauthorizedHandler(clearSessionState), [])
 
   useEffect(() => {
@@ -445,6 +448,8 @@ export default function App() {
       clearTimeout(timer)
       events.forEach(name => window.removeEventListener(name, onActivity))
     }
+    // Re-arm only when the session or idle limit changes, not on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth.authed, auth.idle])
 
   useEffect(() => {
@@ -467,6 +472,8 @@ export default function App() {
     }
 
     boot()
+    // Boot once per sign-in; bootedRef guards against duplicate refreshes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth.authed])
 
   useEffect(() => {
@@ -650,7 +657,7 @@ export default function App() {
         <div className="side-label">WORKSPACE</div>
 
         <nav>
-          {modules.map(({ key: viewKey, name, description, icon: Icon, active }) => {
+          {modules.map(({ key: viewKey, name, description, icon: Icon }) => {
             const selected = Boolean(viewKey) && view === viewKey
             const Tag = viewKey ? 'button' : 'div'
 

@@ -75,9 +75,12 @@ export default function QAScanner() {
     return () => clearTimeout(timer.current)
   }, [loadHistory])
 
+  // Reset only when the scan changes; depending on comparison would wipe a newly
+  // chosen baseline after its comparison finishes loading.
   useEffect(() => {
     setBaseline('')
     setComparison(scan?.report?.comparison ?? null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scan?.id])
 
   async function changeBaseline(value) {

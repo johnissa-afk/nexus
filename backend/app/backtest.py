@@ -245,7 +245,7 @@ def simulate_managed(bars: list[dict], strategy: str, params: dict, allow_short:
         return 1 + frac * side * (end / start - 1)
 
     for i in range(1, n):
-        o, h, l, c = bars[i]["o"], bars[i]["h"], bars[i]["l"], bars[i]["c"]
+        o, h, low, c = bars[i]["o"], bars[i]["h"], bars[i]["l"], bars[i]["c"]
         factor, acted = 1.0, False
 
         def close_out(price, reason, extra_cost=0.0):
@@ -261,8 +261,8 @@ def simulate_managed(bars: list[dict], strategy: str, params: dict, allow_short:
             """Resolve stop/target within the bar. Returns True if the position closed."""
             nonlocal factor, pos
             side = pos["side"]
-            stop_hit = l <= pos["stop"] if side > 0 else h >= pos["stop"]
-            target_hit = h >= pos["target"] if side > 0 else l <= pos["target"]
+            stop_hit = low <= pos["stop"] if side > 0 else h >= pos["stop"]
+            target_hit = h >= pos["target"] if side > 0 else low <= pos["target"]
 
             if stop_hit:
                 pos["ref"] = start_price

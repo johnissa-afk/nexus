@@ -1,0 +1,11 @@
+target-version = "py311"
+line-length = 120
+
+[lint]
+# Keep the first pass focused on errors that can hide real bugs. Import sorting
+# and style-only rules can be enabled later without mixing them into refactors.
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+# main.py loads backend/.env before importing local modules that bind settings.
+"app/main.py" = ["E402"]

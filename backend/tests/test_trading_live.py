@@ -1,7 +1,6 @@
 """Live-path safety tests against a mocked Alpaca API. No network, no real money."""
 
 import asyncio
-import json
 
 import httpx
 import pytest

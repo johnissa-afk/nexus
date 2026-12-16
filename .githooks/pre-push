@@ -1,0 +1,13 @@
+#!/bin/sh
+# Run the same full quality gate as .\scripts\check.ps1 before every push.
+# Enable once per clone with: git config core.hooksPath .githooks
+set -eu
+
+root="$(git rev-parse --show-toplevel)"
+
+echo "Running NEXUS pre-push checks..."
+if command -v pwsh >/dev/null 2>&1; then
+    exec pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$root/scripts/check.ps1"
+fi
+
+exec powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$root/scripts/check.ps1"

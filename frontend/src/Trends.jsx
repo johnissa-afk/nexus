@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip,
   CartesianGrid, Legend
@@ -54,7 +54,7 @@ export default function Trends() {
   const [error, setError] = useState(null)
   const [loading, setLoading] = useState(false)
 
-  async function load(range = days) {
+  const load = useCallback(async (range = days) => {
     setLoading(true)
 
     try {
@@ -70,11 +70,11 @@ export default function Trends() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [days])
 
   useEffect(() => {
     load(days)
-  }, [days])
+  }, [days, load])
 
   const points = (data?.points ?? []).map(point => ({
     ...point,

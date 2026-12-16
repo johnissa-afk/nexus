@@ -266,7 +266,7 @@ export default function Automations() {
   const [timezone, setTimezone] = useState('')
   const inFlight = useRef(false)
 
-  const load = useCallback(async ({ quiet = false } = {}) => {
+  const load = useCallback(async () => {
     if (inFlight.current) return
 
     inFlight.current = true

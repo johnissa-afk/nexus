@@ -67,7 +67,7 @@ describe('Automations templates and chaining', () => {
       then_automation_id: null
     }
 
-    vi.mocked(apiFetch).mockImplementation(async (url, init = {}) => {
+    vi.mocked(apiFetch).mockImplementation(async (url) => {
       if (url === '/api/automations') {
         return response({
           automations: [automation],
