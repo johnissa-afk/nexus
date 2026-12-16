@@ -392,17 +392,48 @@ async def _execute_job(job: dict, trigger: str, chain: tuple[str, ...] = ()) -> 
 
     run = await asyncio.to_thread(automations.get_run, run_id)
 
-    if run and trigger == "schedule":
-        if run["status"] == "success":
-            summary = " ".join((run.get("output") or "Completed.").split())[:160]
+    if run and run["status"] == "success":
+        outcome = await asyncio.to_thread(
+            automations.record_success, job["id"]
+        )
+        summary = " ".join((run.get("output") or "Completed.").split())[:160]
+
+        if outcome["recovered"] and outcome["notify_recovery"]:
+            attempt = int(run.get("attempt") or 1)
+            message = (
+                f"Succeeded on attempt {attempt}. {summary}"
+                if attempt > 1 else summary
+            )
+            await asyncio.to_thread(
+                notifications.notify,
+                f"Automation recovered: {job['name']}",
+                message,
+                "automation",
+            )
+        elif trigger == "schedule":
             await asyncio.to_thread(
                 notifications.notify,
                 f"Automation complete: {job['name']}",
                 summary,
                 "automation",
             )
-        elif run["status"] == "error":
+    elif run and run["status"] == "error":
+        attempt = int(run.get("attempt") or 1)
+        retry = await asyncio.to_thread(
+            automations.plan_retry, job["id"], attempt, trigger
+        )
+
+        if retry["scheduled"]:
+            logger.info(
+                "Automation '%s' failed (attempt %s); retry %s in %s minute(s)",
+                job.get("name"), attempt, attempt + 1, retry["delay_minutes"],
+            )
+        else:
             detail = " ".join((run.get("error") or "Unknown error").split())[:160]
+
+            if attempt > 1:
+                detail = f"Failed after {attempt} attempts. {detail}"
+
             await asyncio.to_thread(
                 notifications.notify,
                 f"Automation failed: {job['name']}",
@@ -459,6 +490,15 @@ async def _run_scheduled(job: dict) -> None:
         _running_jobs.discard(job["id"])
 
 
+async def _run_retry(job: dict) -> None:
+    try:
+        await _execute_job(job, "auto_retry")
+    except ValueError as error:
+        logger.info("Automation '%s' retry skipped: %s", job.get("name"), error)
+    finally:
+        _running_jobs.discard(job["id"])
+
+
 async def _automation_worker() -> None:
     while True:
         try:
@@ -473,6 +513,21 @@ async def _automation_worker() -> None:
 
                     _running_jobs.add(job["id"])
                     task = asyncio.create_task(_run_scheduled(job))
+                    _job_tasks.add(task)
+                    task.add_done_callback(_job_tasks.discard)
+
+                # Retries respect the same in-flight claim; if the job is busy
+                # now, retry_at stays due and is picked up on a later tick.
+                retries = await asyncio.to_thread(
+                    automations.due_retries
+                )
+
+                for job in retries:
+                    if job["id"] in _running_jobs:
+                        continue
+
+                    _running_jobs.add(job["id"])
+                    task = asyncio.create_task(_run_retry(job))
                     _job_tasks.add(task)
                     task.add_done_callback(_job_tasks.discard)
         except asyncio.CancelledError:
@@ -1446,6 +1501,8 @@ class AutomationCreate(BaseModel):
     authorized: bool = False
     enabled: bool = False
     then_automation_id: str | None = Field(default=None, max_length=64)
+    max_retries: int = Field(default=0, ge=0, le=automations.MAX_RETRIES)
+    notify_recovery: bool = True
 
 
 class AutomationUpdate(BaseModel):
@@ -1465,6 +1522,10 @@ class AutomationUpdate(BaseModel):
     authorized: bool | None = None
     enabled: bool | None = None
     then_automation_id: str | None = Field(default=None, max_length=64)
+    max_retries: int | None = Field(
+        default=None, ge=0, le=automations.MAX_RETRIES
+    )
+    notify_recovery: bool | None = None
 
 
 def _title_from(message: str) -> str:
@@ -2556,6 +2617,8 @@ async def create_automation(request: AutomationCreate):
             request.run_at,
             request.target,
             request.then_automation_id,
+            request.max_retries,
+            request.notify_recovery,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

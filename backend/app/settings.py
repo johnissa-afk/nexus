@@ -69,6 +69,8 @@ def _automation_payload(item: dict, names: dict[str, str]) -> dict:
         "then_automation_name": names.get(item.get("then_automation_id") or ""),
         "enabled": bool(item.get("enabled")),
         "authorized": bool(item.get("authorized")),
+        "max_retries": int(item.get("max_retries") or 0),
+        "notify_recovery": bool(item.get("notify_recovery", True)),
     }
 
 
@@ -154,6 +156,12 @@ def _import_automations(items, warnings: list[str]) -> tuple[int, dict[str, str]
                 days_of_week=raw.get("days_of_week"),
                 run_at=raw.get("run_at"),
                 target=_text(raw.get("target"), 500),
+                max_retries=int(raw.get("max_retries") or 0),
+                notify_recovery=(
+                    True
+                    if raw.get("notify_recovery") is None
+                    else bool(raw.get("notify_recovery"))
+                ),
             )
         except (TypeError, ValueError) as exc:
             warnings.append(f"Skipped automation '{name}': {exc}")

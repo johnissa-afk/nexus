@@ -50,7 +50,12 @@ NEXUS is a local-first dashboard with six active modules:
   and authorization before saving. A run missed by more than 15 minutes is skipped and logged
   instead of running late (a missed one-off is paused). Run history shows each
   attempt, its duration, and output or error, and failed or skipped runs can be
-  retried explicitly. If the backend stops while
+  retried explicitly. Each job can also request up to 3 automatic retries after a
+  failed run (default 0), waiting 1, 5, then 15 minutes between attempts; skipped
+  and interrupted runs are never retried automatically, every retry is logged as
+  its own attempt, and chained jobs run only after the final success. After the
+  last retry fails, a failure notification is sent through the enabled channels,
+  with an optional recovery notice on the next success. If the backend stops while
   a run is executing, startup marks it as interrupted rather than rerunning it;
   review the run history and start it again explicitly. A database-level claim
   prevents the same job from running twice, even across worker processes.
@@ -126,7 +131,9 @@ NEXUS is a local-first dashboard with six active modules:
   explicit request, but never runs one on its own, and the confirmed result is
   shown even when the conversational model is unavailable.
 - Notifications: Windows toasts and an optional Telegram channel when a
-  scheduled automation finishes or fails, when a security scan finds new
+  scheduled automation finishes, when an automation finally fails (after its
+  automatic retries, if any), when a previously failed automation recovers,
+  when a security scan finds new
   devices/ports, when a QA scan completes, and for trading events (orders,
   exits, kill switch, auto-trader changes). A Notification Center on the
   Overview page shows recent events (delivered or suppressed), per-module
@@ -324,7 +331,7 @@ All `/api` routes require a signed-in session unless noted.
 **Automation**
 - `GET /api/automations` — jobs, engine switch state, run totals, local timezone
 - `POST /api/automations` — create a job (interval, weekly time, or one-off `run_at`)
-- `PATCH /api/automations/{id}` — rename, reschedule, authorize, enable, or pause
+- `PATCH /api/automations/{id}` - rename, reschedule, authorize, enable, pause, or tune retries
 - `DELETE /api/automations/{id}` — remove a job and its run history
 - `POST /api/automations/{id}/run` - run an authorized job immediately
 - `POST /api/automations/{id}/runs/{run_id}/retry` - re-run a failed or skipped run
@@ -549,6 +556,9 @@ NEXUS/
   actions can exist, a job must be authorized before it is enabled, and every run
   is recorded. QA scans require a target you are authorized to test. Nothing can
   execute shell commands. `AUTOMATIONS_ENABLED=false` disables scheduled runs.
+  Automatic retries apply only to failed runs, respect the single-run claim, and
+  never apply to skipped or interrupted runs. Pausing, deauthorizing, or lowering
+  the retry limit cancels a pending retry.
 - JARVIS can only request the same allowlisted actions. Each request is previewed
   first and needs an exact typed phrase (`RUN`, `SCAN`, `BACKUP`, `VERIFY`, or
   `REPORT`); suggestions never execute themselves. The assistant cannot place

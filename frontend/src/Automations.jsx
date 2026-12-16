@@ -214,6 +214,8 @@ function formatSchedule(automation) {
 function statusOf(automation) {
   if (!automation.authorized) return 'draft'
 
+  if (automation.retry_at) return 'active'
+
   if (
     automation.schedule_type === 'once' &&
     !automation.enabled &&
@@ -261,7 +263,9 @@ export default function Automations() {
     days_of_week: ALL_DAYS,
     run_at: defaultRunAt(),
     authorized: false,
-    then_automation_id: ''
+    then_automation_id: '',
+    max_retries: 0,
+    notify_recovery: true
   })
   const [timezone, setTimezone] = useState('')
   const inFlight = useRef(false)
@@ -361,7 +365,9 @@ export default function Automations() {
           run_at: form.schedule_type === 'once' ? form.run_at : null,
           authorized: form.authorized,
           enabled: form.authorized,
-          then_automation_id: form.then_automation_id || null
+          then_automation_id: form.then_automation_id || null,
+          max_retries: Number(form.max_retries) || 0,
+          notify_recovery: form.notify_recovery
         })
       })
       const payload = await response.json()
@@ -382,7 +388,9 @@ export default function Automations() {
         days_of_week: ALL_DAYS,
         run_at: defaultRunAt(),
         authorized: false,
-        then_automation_id: ''
+        then_automation_id: '',
+        max_retries: 0,
+        notify_recovery: true
       })
       await load({ quiet: true })
     } catch (err) {
@@ -537,7 +545,9 @@ export default function Automations() {
         ? toInputValue(new Date(automation.run_at))
         : defaultRunAt(),
       authorized: automation.authorized,
-      then_automation_id: automation.then_automation_id || ''
+      then_automation_id: automation.then_automation_id || '',
+      max_retries: automation.max_retries ?? 0,
+      notify_recovery: automation.notify_recovery !== false
     })
   }
 
@@ -603,7 +613,9 @@ export default function Automations() {
           run_at: editForm.schedule_type === 'once' ? editForm.run_at : null,
           authorized: editForm.authorized,
           enabled: editForm.authorized && automation.enabled,
-          then_automation_id: editForm.then_automation_id || ''
+          then_automation_id: editForm.then_automation_id || '',
+          max_retries: Number(editForm.max_retries) || 0,
+          notify_recovery: editForm.notify_recovery
         })
       })
       const payload = await response.json()
@@ -905,6 +917,43 @@ export default function Automations() {
             Chaining only runs the next job when this one succeeds. Each chained
             job must already be authorized, and loops are rejected.
           </p>
+
+          <label htmlFor="automation-max-retries">ON FAILURE, RETRY</label>
+          <select
+            id="automation-max-retries"
+            value={form.max_retries}
+            onChange={event =>
+              setForm(prev => ({ ...prev, max_retries: event.target.value }))}
+          >
+            <option value={0}>No automatic retries</option>
+            <option value={1}>1 retry — after 1 minute</option>
+            <option value={2}>2 retries — after 1 min, then 5 min</option>
+            <option value={3}>3 retries — after 1 min, 5 min, then 15 min</option>
+          </select>
+          <p className="muted">
+            Automatic retries apply only to failed runs, never skipped or
+            interrupted ones. After the last retry fails, NEXUS notifies you
+            through the enabled notification channels.
+          </p>
+
+          <label className="authorize">
+            <input
+              type="checkbox"
+              checked={form.notify_recovery}
+              onChange={event =>
+                setForm(prev => ({
+                  ...prev,
+                  notify_recovery: event.target.checked
+                }))}
+            />
+            <span>
+              <b>Send a recovery notice when a later run succeeds.</b>
+              <small>
+                Sent once after the final failure has been reported, using your
+                notification switches and quiet hours.
+              </small>
+            </span>
+          </label>
 
           <label className="authorize">
             <input
@@ -1213,6 +1262,46 @@ export default function Automations() {
                         ))}
                     </select>
 
+                    <label htmlFor={`edit-max-retries-${automation.id}`}>
+                      ON FAILURE, RETRY
+                    </label>
+                    <select
+                      id={`edit-max-retries-${automation.id}`}
+                      value={editForm.max_retries}
+                      onChange={event =>
+                        setEditForm(prev => ({
+                          ...prev,
+                          max_retries: event.target.value
+                        }))}
+                    >
+                      <option value={0}>No automatic retries</option>
+                      <option value={1}>1 retry — after 1 minute</option>
+                      <option value={2}>2 retries — after 1 min, then 5 min</option>
+                      <option value={3}>3 retries — after 1 min, 5 min, then 15 min</option>
+                    </select>
+                    <p className="muted">
+                      Failed runs retry automatically; skipped and interrupted
+                      runs do not. The final failure sends a notification.
+                    </p>
+
+                    <label className="authorize">
+                      <input
+                        type="checkbox"
+                        checked={editForm.notify_recovery}
+                        onChange={event =>
+                          setEditForm(prev => ({
+                            ...prev,
+                            notify_recovery: event.target.checked
+                          }))}
+                      />
+                      <span>
+                        <b>Send a recovery notice when a later run succeeds.</b>
+                        <small>
+                          Sent once after the final failure has been reported.
+                        </small>
+                      </span>
+                    </label>
+
                     <label className="authorize">
                       <input
                         type="checkbox"
@@ -1300,7 +1389,8 @@ export default function Automations() {
                       </button>
                     )}
 
-                    {automation.authorized && status !== 'done' && (
+                    {automation.authorized && status !== 'done'
+                      && !(automation.schedule_type === 'once' && automation.retry_at) && (
                       <button
                         type="button"
                         className="ghost-btn"
@@ -1354,6 +1444,12 @@ export default function Automations() {
                   <span>
                     RUNS <b>{automation.run_count ?? 0}</b>
                   </span>
+                  {automation.retry_at && (
+                    <span>
+                      RETRY <b>{formatRelative(automation.retry_at)}</b>
+                      <small>attempt {Number(automation.retry_count || 0) + 1}</small>
+                    </span>
+                  )}
                 </div>
 
                 {automation.last_error && (
@@ -1403,7 +1499,9 @@ export default function Automations() {
                             {run.status.toUpperCase()}
                           </span>
                           <span className="muted">
-                            {run.trigger} · {formatWhen(run.started_at)}
+                            {run.trigger.replaceAll('_', ' ')}
+                            {(run.attempt || 1) > 1 ? ` · attempt ${run.attempt}` : ''}
+                            {` · ${formatWhen(run.started_at)}`}
                             {runDuration(run) ? ` · ${runDuration(run)}` : ''}
                           </span>
                           {(run.status === 'error' || run.status === 'skipped') && (

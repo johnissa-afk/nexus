@@ -27,6 +27,9 @@ ALLOWED_ACTIONS = (
 MAX_RUNS_PER_AUTOMATION = 50
 SCHEDULE_TYPES = ("interval", "time", "once")
 ALL_DAYS = "0,1,2,3,4,5,6"
+# Automatic retries only ever apply to failed runs. Delays grow with each retry.
+RETRY_DELAYS_MINUTES = (1, 5, 15)
+MAX_RETRIES = len(RETRY_DELAYS_MINUTES)
 # A fixed-time job that is later than this when the scheduler wakes up (for
 # example because the PC was off) is skipped and logged, not run late.
 MISSED_GRACE_MINUTES = 15
@@ -56,7 +59,12 @@ _AUTOMATION_COLUMNS = f"""
     updated_at       TEXT NOT NULL,
     last_run_at      TEXT,
     next_run_at      TEXT,
-    then_automation_id TEXT
+    then_automation_id TEXT,
+    max_retries      INTEGER NOT NULL DEFAULT 0,
+    notify_recovery  INTEGER NOT NULL DEFAULT 1,
+    retry_at         TEXT,
+    retry_count      INTEGER NOT NULL DEFAULT 0,
+    failure_open     INTEGER NOT NULL DEFAULT 0
 """
 
 SCHEMA = f"""
@@ -67,6 +75,7 @@ CREATE TABLE IF NOT EXISTS automation_runs (
     automation_id   TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
     trigger         TEXT NOT NULL,
     status          TEXT NOT NULL,
+    attempt         INTEGER NOT NULL DEFAULT 1,
     output          TEXT,
     error           TEXT,
     started_at      TEXT NOT NULL,
@@ -103,14 +112,16 @@ def _migrate_action_check(conn) -> None:
                 id, name, action, prompt, target, provider, interval_minutes,
                 schedule_type, time_of_day, days_of_week, run_at, enabled,
                 authorized, created_at, updated_at, last_run_at, next_run_at,
-                then_automation_id
+                then_automation_id, max_retries, notify_recovery, retry_at,
+                retry_count, failure_open
             )
             SELECT
                 id, name, action, COALESCE(prompt, ''),
                 COALESCE(target, ''), provider, interval_minutes, schedule_type,
                 time_of_day, days_of_week, run_at, enabled, authorized,
                 created_at, updated_at, last_run_at, next_run_at,
-                then_automation_id
+                then_automation_id, max_retries, notify_recovery, retry_at,
+                retry_count, failure_open
               FROM automations;
             DROP TABLE automations;
             ALTER TABLE automations_new RENAME TO automations;
@@ -173,9 +184,25 @@ def init_db() -> int:
             ("run_at", "TEXT"),
             ("target", "TEXT NOT NULL DEFAULT ''"),
             ("then_automation_id", "TEXT"),
+            ("max_retries", "INTEGER NOT NULL DEFAULT 0"),
+            ("notify_recovery", "INTEGER NOT NULL DEFAULT 1"),
+            ("retry_at", "TEXT"),
+            ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("failure_open", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE automations ADD COLUMN {name} {definition}")
+
+        run_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(automation_runs)")
+        }
+
+        if "attempt" not in run_columns:
+            conn.execute(
+                "ALTER TABLE automation_runs "
+                "ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1"
+            )
 
         _migrate_action_check(conn)
 
@@ -203,8 +230,11 @@ def _iso(value: datetime) -> str:
 
 def _as_automation(row) -> dict:
     item = dict(row)
-    item["enabled"] = bool(item["enabled"])
-    item["authorized"] = bool(item["authorized"])
+
+    for name in ("enabled", "authorized", "notify_recovery", "failure_open"):
+        if name in item:
+            item[name] = bool(item[name])
+
     return item
 
 
@@ -304,6 +334,23 @@ def local_timezone_label() -> str:
     return f"UTC{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
 
 
+def retry_delay_minutes(retry_number: int) -> int:
+    """Delay before automatic retry N (1-based): 1, 5, then 15 minutes."""
+    index = min(max(1, int(retry_number)), len(RETRY_DELAYS_MINUTES)) - 1
+    return RETRY_DELAYS_MINUTES[index]
+
+
+def _validate_max_retries(max_retries) -> int:
+    if (
+        isinstance(max_retries, bool)
+        or not isinstance(max_retries, int)
+        or not 0 <= max_retries <= MAX_RETRIES
+    ):
+        raise ValueError(f"Max retries must be between 0 and {MAX_RETRIES}.")
+
+    return max_retries
+
+
 def _validate_action_fields(action: str, prompt: str, target: str) -> None:
     if action == "chat" and not (prompt or "").strip():
         raise ValueError("A chat automation needs a prompt.")
@@ -363,6 +410,8 @@ def create_automation(
     run_at: str | None = None,
     target: str = "",
     then_automation_id: str | None = None,
+    max_retries: int = 0,
+    notify_recovery: bool = True,
 ) -> dict:
     schedule_type, time_of_day, days_of_week, run_at = normalize_schedule(
         schedule_type, time_of_day, days_of_week, run_at
@@ -371,6 +420,7 @@ def create_automation(
     if action not in ALLOWED_ACTIONS:
         raise ValueError(f"Action '{action}' is not permitted.")
 
+    max_retries = _validate_max_retries(max_retries)
     _validate_action_fields(action, prompt, target)
     then_automation_id = (then_automation_id or "").strip() or None
     _validate_chain("", then_automation_id)
@@ -399,6 +449,11 @@ def create_automation(
         "last_run_at": None,
         "next_run_at": None,
         "then_automation_id": then_automation_id,
+        "max_retries": max_retries,
+        "notify_recovery": int(bool(notify_recovery)),
+        "retry_at": None,
+        "retry_count": 0,
+        "failure_open": 0,
     }
     automation["next_run_at"] = compute_next_run(automation, now) if enabled and authorized else None
 
@@ -409,12 +464,16 @@ def create_automation(
                 id, name, action, prompt, target, provider, interval_minutes,
                 schedule_type, time_of_day, days_of_week, run_at,
                 enabled, authorized, created_at, updated_at,
-                last_run_at, next_run_at, then_automation_id
+                last_run_at, next_run_at, then_automation_id,
+                max_retries, notify_recovery, retry_at, retry_count,
+                failure_open
             ) VALUES (
                 :id, :name, :action, :prompt, :target, :provider, :interval_minutes,
                 :schedule_type, :time_of_day, :days_of_week, :run_at,
                 :enabled, :authorized, :created_at, :updated_at,
-                :last_run_at, :next_run_at, :then_automation_id
+                :last_run_at, :next_run_at, :then_automation_id,
+                :max_retries, :notify_recovery, :retry_at, :retry_count,
+                :failure_open
             )
             """,
             automation,
@@ -481,6 +540,24 @@ def update_automation(automation_id: str, changes: dict) -> dict | None:
     if merged["enabled"] and not merged["authorized"]:
         raise ValueError("An automation must be authorized before it can run.")
 
+    merged["max_retries"] = _validate_max_retries(merged.get("max_retries", 0))
+    merged["notify_recovery"] = bool(merged.get("notify_recovery", True))
+
+    # Pausing, deauthorizing, or lowering the retry limit cancels a pending retry.
+    pending_retry = current.get("retry_at")
+    retry_count = int(current.get("retry_count") or 0)
+
+    if pending_retry and (
+        not merged["authorized"]
+        or (not merged["enabled"] and current["enabled"])
+        or retry_count > merged["max_retries"]
+    ):
+        merged["retry_at"] = None
+        merged["retry_count"] = 0
+    else:
+        merged["retry_at"] = current.get("retry_at")
+        merged["retry_count"] = retry_count
+
     (
         merged["schedule_type"],
         merged["time_of_day"],
@@ -520,7 +597,9 @@ def update_automation(automation_id: str, changes: dict) -> dict | None:
                SET name = ?, action = ?, prompt = ?, target = ?, provider = ?,
                    interval_minutes = ?, schedule_type = ?, time_of_day = ?,
                    days_of_week = ?, run_at = ?, enabled = ?, authorized = ?,
-                   updated_at = ?, next_run_at = ?, then_automation_id = ?
+                   updated_at = ?, next_run_at = ?, then_automation_id = ?,
+                   max_retries = ?, notify_recovery = ?, retry_at = ?,
+                   retry_count = ?
              WHERE id = ?
             """,
             (
@@ -539,6 +618,10 @@ def update_automation(automation_id: str, changes: dict) -> dict | None:
                 _iso(now),
                 merged["next_run_at"],
                 merged["then_automation_id"],
+                merged["max_retries"],
+                int(merged["notify_recovery"]),
+                merged["retry_at"],
+                merged["retry_count"],
                 automation_id,
             ),
         )
@@ -625,6 +708,26 @@ def _skip_missed(item: dict, scheduled: datetime, now: datetime) -> None:
         )
 
 
+def due_retries() -> list[dict]:
+    """Automations with an automatic retry that is due now."""
+    now = _now()
+
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+              FROM automations
+             WHERE authorized = 1
+               AND retry_at IS NOT NULL
+               AND retry_at <= ?
+             ORDER BY retry_at
+            """,
+            (_iso(now),),
+        ).fetchall()
+
+    return [_as_automation(row) for row in rows]
+
+
 def start_run(automation_id: str, trigger: str) -> int:
     """Reserve a run, advance the schedule, and record a 'running' entry."""
     now = _now()
@@ -639,37 +742,58 @@ def start_run(automation_id: str, trigger: str) -> int:
             raise ValueError("Automation not found.")
 
         is_one_off = row["schedule_type"] == "once"
-        fires_schedule = is_one_off and trigger == "schedule"
 
-        if fires_schedule:
-            next_run_at = None
-            enabled = 0
-        elif is_one_off:
-            # A manual run does not consume the scheduled one-off slot.
+        if trigger == "auto_retry":
+            if not row["authorized"]:
+                raise ValueError("Automation is not authorized.")
+            if not row["retry_at"]:
+                raise ValueError("No retry is scheduled for this automation.")
+            if datetime.fromisoformat(row["retry_at"]) > now:
+                raise ValueError("The scheduled retry is not due yet.")
+
+            # The retry slot was counted when it was scheduled.
+            retry_count = int(row["retry_count"] or 0)
+            attempt = retry_count + 1
+            last_run_at = _iso(now)
             next_run_at = row["next_run_at"]
             enabled = row["enabled"]
         else:
-            next_run_at = compute_next_run(dict(row), now) if row["enabled"] else None
-            enabled = row["enabled"]
+            fires_schedule = is_one_off and trigger == "schedule"
+
+            if fires_schedule:
+                next_run_at = None
+                enabled = 0
+            elif is_one_off:
+                # A manual run does not consume the scheduled one-off slot.
+                next_run_at = row["next_run_at"]
+                enabled = row["enabled"]
+            else:
+                next_run_at = compute_next_run(dict(row), now) if row["enabled"] else None
+                enabled = row["enabled"]
+
+            # Any fresh run replaces a pending automatic retry chain.
+            attempt = 1
+            retry_count = 0
+            last_run_at = _iso(now)
 
         conn.execute(
             """
             UPDATE automations
                SET last_run_at = ?, next_run_at = ?, updated_at = ?,
-                   enabled = ?
+                   enabled = ?, retry_at = NULL, retry_count = ?
              WHERE id = ?
             """,
-            (_iso(now), next_run_at, _iso(now), enabled, automation_id),
+            (last_run_at, next_run_at, _iso(now), enabled, retry_count, automation_id),
         )
 
         try:
             cursor = conn.execute(
                 """
                 INSERT INTO automation_runs (
-                    automation_id, trigger, status, started_at
-                ) VALUES (?, ?, 'running', ?)
+                    automation_id, trigger, status, attempt, started_at
+                ) VALUES (?, ?, 'running', ?, ?)
                 """,
-                (automation_id, trigger, _iso(now)),
+                (automation_id, trigger, attempt, _iso(now)),
             )
         except sqlite3.IntegrityError as error:
             raise ValueError(
@@ -712,6 +836,102 @@ def finish_run(
         )
 
 
+def plan_retry(automation_id: str, attempt: int, trigger: str) -> dict:
+    """After a failed attempt, queue the next automatic retry or close the chain.
+
+    Called only by the executor when a run's action raised an error, so skipped,
+    interrupted, and successful runs never enter the retry chain.
+    """
+    now = _now()
+    attempt = max(1, int(attempt or 1))
+
+    with connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM automations WHERE id = ?",
+            (automation_id,),
+        ).fetchone()
+
+        if row is None:
+            return {
+                "scheduled": False, "attempt": attempt, "max_retries": 0,
+                "retry_at": None, "delay_minutes": None, "final": True,
+            }
+
+        max_retries = max(0, int(row["max_retries"] or 0))
+        retries_used = attempt - 1
+        schedule_type = row["schedule_type"] or "interval"
+        # One-off jobs pause themselves when they fire; their failure chain may
+        # still finish. A job the user paused has retry_at cleared on update.
+        retry_allowed = bool(row["authorized"]) and (
+            bool(row["enabled"])
+            or (schedule_type == "once" and trigger in ("schedule", "auto_retry"))
+        )
+
+        if not retry_allowed or retries_used >= max_retries:
+            conn.execute(
+                """
+                UPDATE automations
+                   SET retry_at = NULL, retry_count = 0, failure_open = 1,
+                       updated_at = ?
+                 WHERE id = ?
+                """,
+                (_iso(now), automation_id),
+            )
+            return {
+                "scheduled": False, "attempt": attempt,
+                "max_retries": max_retries, "retry_at": None,
+                "delay_minutes": None, "final": True,
+            }
+
+        retry_number = retries_used + 1
+        delay = retry_delay_minutes(retry_number)
+        retry_at = _iso(now + timedelta(minutes=delay))
+
+        conn.execute(
+            """
+            UPDATE automations
+               SET retry_at = ?, retry_count = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (retry_at, retry_number, _iso(now), automation_id),
+        )
+
+        return {
+            "scheduled": True, "attempt": attempt + 1,
+            "max_retries": max_retries, "retry_at": retry_at,
+            "delay_minutes": delay, "final": False,
+        }
+
+
+def record_success(automation_id: str) -> dict:
+    """Clear retry/failure state after a success; report whether to notice recovery."""
+    now = _iso(_now())
+
+    with connection() as conn:
+        row = conn.execute(
+            "SELECT failure_open, notify_recovery FROM automations WHERE id = ?",
+            (automation_id,),
+        ).fetchone()
+
+        if row is None:
+            return {"recovered": False, "notify_recovery": True}
+
+        conn.execute(
+            """
+            UPDATE automations
+               SET retry_at = NULL, retry_count = 0, failure_open = 0,
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (now, automation_id),
+        )
+
+        return {
+            "recovered": bool(row["failure_open"]),
+            "notify_recovery": bool(row["notify_recovery"]),
+        }
+
+
 def get_run(run_id: int) -> dict | None:
     with connection() as conn:
         row = conn.execute(
@@ -726,7 +946,7 @@ def list_runs(automation_id: str, limit: int = 10) -> list[dict]:
     with connection() as conn:
         rows = conn.execute(
             """
-            SELECT id, automation_id, trigger, status, output, error,
+            SELECT id, automation_id, trigger, status, attempt, output, error,
                    started_at, finished_at
               FROM automation_runs
              WHERE automation_id = ?
