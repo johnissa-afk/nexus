@@ -32,6 +32,7 @@ from .routers import alerts as alert_routes
 from .routers import backup as backup_routes
 from .routers import health as health_routes
 from .routers import notifications as notification_routes
+from .routers import trends as trend_routes
 
 logger = logging.getLogger("nexus")
 
@@ -1556,44 +1557,7 @@ async def settings_import(request: SettingsImportBody):
 app.include_router(alert_routes.router)
 
 
-@app.get("/api/trends")
-async def trend_history(days: int = 30):
-    return await asyncio.to_thread(trends.history, days)
-
-
-@app.post("/api/trends/capture", status_code=201)
-async def trend_capture():
-    return await _capture_trend()
-
-
-@app.get("/api/trends/export.csv")
-async def trend_export_csv(days: int = 30):
-    payload = await asyncio.to_thread(trends.history, days)
-    body = trends.to_csv(payload)
-    return Response(
-        body,
-        media_type="text/csv; charset=utf-8",
-        headers={
-            "Content-Disposition": (
-                f'attachment; filename="nexus-trends-{payload["days"]}d.csv"'
-            )
-        },
-    )
-
-
-@app.get("/api/trends/export.json")
-async def trend_export_json(days: int = 30):
-    payload = await asyncio.to_thread(trends.history, days)
-    body = trends.to_json(payload)
-    return Response(
-        body,
-        media_type="application/json; charset=utf-8",
-        headers={
-            "Content-Disposition": (
-                f'attachment; filename="nexus-trends-{payload["days"]}d.json"'
-            )
-        },
-    )
+app.include_router(trend_routes.create_router(_capture_trend))
 
 
 # ---------------------------------------------------------- JARVIS actions

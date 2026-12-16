@@ -4,10 +4,11 @@ import asyncio
 
 import httpx
 
-from app import alerts, main, notifications
+from app import alerts, main, notifications, trends
 from app.routers import alerts as alert_routes
 from app.routers import backup, health
 from app.routers import notifications as notification_routes
+from app.routers import trends as trend_routes
 
 BACKUP_PATHS = {
     ("GET", "/api/backup"),
@@ -30,6 +31,13 @@ ALERT_PATHS = {
     ("PATCH", "/api/alerts/rules/{rule_id}"),
     ("DELETE", "/api/alerts/rules/{rule_id}"),
     ("GET", "/api/alerts/events"),
+}
+
+TREND_PATHS = {
+    ("GET", "/api/trends"),
+    ("POST", "/api/trends/capture"),
+    ("GET", "/api/trends/export.csv"),
+    ("GET", "/api/trends/export.json"),
 }
 
 
@@ -63,12 +71,21 @@ def test_alert_router_owns_alert_endpoints():
     assert _route_methods(alert_routes.router) == ALERT_PATHS
 
 
+def test_trend_router_owns_trend_endpoints():
+    async def capture():
+        return {}
+
+    assert _route_methods(trend_routes.create_router(capture)) == TREND_PATHS
+
+
 def test_app_mounts_each_split_route():
     paths = main.app.openapi()["paths"]
 
     assert set(paths["/api/health"]) == {"get"}
 
-    for method, path in BACKUP_PATHS | NOTIFICATION_PATHS | ALERT_PATHS:
+    for method, path in (
+        BACKUP_PATHS | NOTIFICATION_PATHS | ALERT_PATHS | TREND_PATHS
+    ):
         assert method.lower() in paths[path]
 
 
@@ -179,3 +196,47 @@ def test_alert_routes_are_reachable_through_the_app(monkeypatch):
     assert set(events.json()) == {"events"}
     assert deleted.status_code == 200
     assert deleted.json()["deleted"] is True
+
+
+def test_trend_routes_are_reachable_through_the_app(monkeypatch):
+    monkeypatch.setattr(main.auth, "ENABLED", False)
+    trends.init_db()
+
+    async def fake_metrics(include_trading=True):
+        return {
+            "open_findings": 5,
+            "high_findings": 2,
+            "untrusted_devices": 1,
+            "qa_score": 91,
+            "qa_delta": 3,
+            "portfolio_equity": 1000,
+            "day_pnl": 10,
+            "day_pnl_pct": 1,
+        }
+
+    monkeypatch.setattr(main, "_signal_metrics", fake_metrics)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
+
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as client:
+            captured = await client.post("/api/trends/capture")
+            history = await client.get("/api/trends?days=7")
+            csv_export = await client.get("/api/trends/export.csv?days=7")
+            json_export = await client.get("/api/trends/export.json?days=7")
+            return captured, history, csv_export, json_export
+
+    captured, history, csv_export, json_export = asyncio.run(scenario())
+
+    assert captured.status_code == 201
+    assert captured.json()["security_open"] == 5
+    assert history.status_code == 200
+    assert history.json()["days"] == 7
+    assert history.json()["latest"]["qa_score"] == 91
+    assert csv_export.status_code == 200
+    assert "text/csv" in csv_export.headers["content-type"]
+    assert csv_export.text.splitlines()[0].startswith("captured_at")
+    assert json_export.status_code == 200
+    assert json_export.json()["points"][0]["security_open"] == 5
