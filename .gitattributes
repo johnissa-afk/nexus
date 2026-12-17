@@ -1,0 +1,3 @@
+# Normalize all text files to LF in the index and working tree so Windows
+# checkouts do not introduce mixed or CRLF line endings.
+* text=auto eol=lf
