@@ -520,6 +520,7 @@ NEXUS/
         backup.py        backup status, verify, create, download, restore routes
         notifications.py notification history, settings, test, clear routes
         alerts.py        alert rule CRUD and event history routes
+        auth.py          authentication, session, activity, and Windows Hello routes
         automations.py   automation CRUD, run history, manual run, and retry routes
         ai.py            AI provider status, live probe, and chat routes
         briefing.py      combined daily briefing route
