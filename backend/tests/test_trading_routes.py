@@ -29,6 +29,10 @@ TRADING_PATHS = {
     ("GET", "/api/trading/auto/preview"),
     ("POST", "/api/trading/auto/enable"),
     ("POST", "/api/trading/auto/disable"),
+    ("GET", "/api/trading/analytics"),
+    ("GET", "/api/trading/journal"),
+    ("PUT", "/api/trading/journal/{trade_key}"),
+    ("DELETE", "/api/trading/journal/{trade_key}"),
 }
 
 

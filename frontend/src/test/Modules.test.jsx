@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import Automations from '../Automations'
@@ -344,5 +344,166 @@ describe('dashboard module smoke tests', () => {
 
     expect(await screen.findByRole('heading', { name: 'System Monitor' })).toBeInTheDocument()
     expect(await screen.findByText(/NEXUS-TEST/)).toBeInTheDocument()
+  })
+})
+
+describe('trading analytics and trade journal', () => {
+  const status = {
+    mode: 'sim',
+    market_open: false,
+    kill: { engaged: false },
+    account: { equity: 10000, cash: 10000, day_pnl: 0 },
+    limits: {},
+    positions: [],
+    auto: { enabled: false }
+  }
+
+  const group = (key, label, netPnl = 265) => ({
+    [key]: label,
+    trades: 6,
+    wins: 5,
+    losses: 1,
+    win_rate_pct: 83.3,
+    net_pnl: netPnl
+  })
+
+  it('shows realized analytics, breakdowns, and applies the broker filter', async () => {
+    const fetchMock = installFetch({
+      '/api/trading/status': status,
+      '/api/trading/watchlist': { quotes: [] },
+      '/api/trading/analytics': {
+        metrics: {
+          trades: 6,
+          wins: 5,
+          losses: 1,
+          scratches: 0,
+          win_rate_pct: 83.3,
+          net_pnl: 265,
+          gross_profit: 290,
+          gross_loss: 25,
+          profit_factor: 11.6,
+          expectancy: 44.17,
+          avg_win: 58,
+          avg_loss: -25,
+          payoff_ratio: 2.32,
+          largest_win: 120,
+          largest_loss: -25,
+          max_drawdown: 25,
+          avg_hold_seconds: 3600,
+          avg_r: 0.67,
+          r_trades: 3,
+          estimated_trades: 1
+        },
+        by_symbol: [group('symbol', 'QQQ', 160), group('symbol', 'AAPL', 100)],
+        by_month: [group('month', '2026-01')],
+        by_source: [group('source', 'manual')],
+        by_direction: [group('direction', 'long')],
+        by_broker: [group('broker', 'sim')],
+        by_tag: [group('tag', 'breakout', 100)],
+        equity_curve: [
+          { index: 1, at: '2026-01-01T16:00:00+00:00', symbol: 'AAPL', trade_key: 'sim:AAPL:1-2', pnl: 100, cumulative: 100 },
+          { index: 2, at: '2026-01-02T15:30:00+00:00', symbol: 'MSFT', trade_key: 'sim:MSFT:3-4', pnl: -25, cumulative: 75 }
+        ],
+        open_lots: 1,
+        filters: { broker: 'all', days: 0 },
+        note: 'Derived from the local ledger, gross of fees.'
+      }
+    })
+
+    render(<Trading />)
+    fireEvent.click(await screen.findByRole('button', { name: 'ANALYTICS' }))
+
+    expect(await screen.findByRole('heading', { name: 'Realized analytics' })).toBeInTheDocument()
+    expect(screen.getByText('NET REALIZED P&L')).toBeInTheDocument()
+    expect(screen.getAllByText('83.3%').length).toBeGreaterThan(0)
+    expect(screen.getByText('11.60')).toBeInTheDocument()
+    expect(screen.getByText('By symbol')).toBeInTheDocument()
+    expect(screen.getByText('By journal tag')).toBeInTheDocument()
+    expect(screen.getByText('Derived from the local ledger, gross of fees.')).toBeInTheDocument()
+    expect(screen.getByText(/open lot\(s\) not yet closed/)).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('BROKER'), { target: { value: 'sim' } })
+    fireEvent.change(screen.getByLabelText('PERIOD'), { target: { value: '30' } })
+
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(
+        ([input]) => String(input).includes('/api/trading/analytics') &&
+          String(input).includes('broker=sim') &&
+          String(input).includes('days=30')
+      )).toBe(true)
+    })
+  })
+
+  it('saves and deletes a journal entry for a closed trade', async () => {
+    const trade = {
+      trade_key: 'sim:AAPL:1-2',
+      broker: 'sim',
+      symbol: 'AAPL',
+      asset: 'stock',
+      direction: 'long',
+      qty: 10,
+      entry_price: 100,
+      exit_price: 110,
+      entry_at: '2026-01-01T15:00:00+00:00',
+      exit_at: '2026-01-01T16:00:00+00:00',
+      hold_seconds: 3600,
+      pnl: 100,
+      pnl_pct: 10,
+      r_multiple: 2,
+      entry_source: 'manual',
+      exit_source: 'manual',
+      stop_loss: 95,
+      estimated: false,
+      note: '',
+      tags: [],
+      rating: null,
+      has_note: false
+    }
+    const fetchMock = installFetch({
+      '/api/trading/status': status,
+      '/api/trading/watchlist': { quotes: [] },
+      '/api/trading/journal': {
+        trades: [trade],
+        total: 1,
+        tags: ['breakout'],
+        filters: { broker: 'all', days: 0, symbol: null, tag: null, limit: 100 },
+        note: 'Derived from the local ledger, gross of fees.'
+      }
+    })
+
+    render(<Trading />)
+    fireEvent.click(await screen.findByRole('button', { name: 'JOURNAL' }))
+
+    expect(await screen.findByRole('heading', { name: 'Trade journal' })).toBeInTheDocument()
+    expect(await screen.findByText('AAPL')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'OPEN' }))
+
+    expect(screen.getByRole('heading', { name: /AAPL · LONG/ })).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('NOTE'), { target: { value: 'Clean breakout' } })
+    fireEvent.change(screen.getByLabelText('TAGS (COMMA SEPARATED)'), { target: { value: 'breakout, a+' } })
+    fireEvent.change(screen.getByLabelText('RATING'), { target: { value: '4' } })
+    fireEvent.click(screen.getByRole('button', { name: 'SAVE JOURNAL' }))
+
+    expect(await screen.findByText('Journal saved for AAPL.')).toBeInTheDocument()
+
+    const save = fetchMock.mock.calls.find(
+      ([input, init]) => String(input).includes('/api/trading/journal/') && init?.method === 'PUT'
+    )
+    expect(save).toBeTruthy()
+    expect(String(save[0])).toContain('/api/trading/journal/sim%3AAAPL%3A1-2')
+    expect(JSON.parse(save[1].body)).toEqual({
+      note: 'Clean breakout',
+      tags: ['breakout', 'a+'],
+      rating: 4
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'DELETE ENTRY' }))
+    expect(await screen.findByText('Journal entry deleted.')).toBeInTheDocument()
+
+    const remove = fetchMock.mock.calls.find(
+      ([input, init]) => String(input).includes('/api/trading/journal/') && init?.method === 'DELETE'
+    )
+    expect(remove).toBeTruthy()
+    expect(String(remove[0])).toContain('/api/trading/journal/sim%3AAAPL%3A1-2')
   })
 })

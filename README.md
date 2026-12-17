@@ -92,6 +92,12 @@ NEXUS is a local-first dashboard with six active modules:
   new orders, live mode, or the auto-trader, and a background poller toasts when
   Alpaca orders fill, cancel, expire, or are rejected. A once-per-day digest after
   the US close reports equity, day P&L, and open positions when there was activity.
+  The Analytics tab reconstructs FIFO round trips from filled ledger orders and
+  shows realized P&L, win rate, profit factor, expectancy, average R multiple,
+  drawdown, an equity curve, and symbol/source/month/tag breakdowns; trades
+  without a captured fill price are flagged as estimated. The Journal tab keeps
+  a note, tags, and a 1-5 rating per closed trade, and journal tags feed the
+  analytics breakdown.
 - Local data backup: download a consistent SQLite snapshot, keep timestamped
   copies under `backend/data/backups` (last 10 by default), and restore a copy
   with a typed confirmation. A safety snapshot is written before every restore.
@@ -368,6 +374,10 @@ All `/api` routes require a signed-in session unless noted.
 - `GET /api/trading/auto`, `PUT /api/trading/auto/config`, `GET /api/trading/auto/preview`
 - `POST /api/trading/auto/enable` — enable with authorization and confirmation
 - `POST /api/trading/auto/disable` — stop the auto-trader
+- `GET /api/trading/analytics` — realized FIFO metrics, breakdowns, and equity curve (`broker`, `days`)
+- `GET /api/trading/journal` — closed trades with journal notes (`broker`, `days`, `symbol`, `tag`, `limit`)
+- `PUT /api/trading/journal/{trade_key}` — save a note, tags, and a 1-5 rating
+- `DELETE /api/trading/journal/{trade_key}` — delete a journal entry
 
 **Backtest strategies** (each run uses the auto-trader's managed mechanics)
 - `sma_cross` — fast/slow SMA; long while fast > slow, short when allowed and fast < slow.
@@ -530,7 +540,7 @@ NEXUS/
         qa.py            QA scan, comparison, summary, and report routes
         security.py      security scan, finding, device, and run history routes
         settings.py      settings export and import routes
-        trading.py       trading status, orders, risk, watchlist, backtest, and auto routes
+        trading.py       trading status, orders, risk, watchlist, backtest, auto, analytics, and journal routes
         trends.py        trend history, capture, and export routes
       db.py              SQLite helpers and database snapshots
       notifications.py   best-effort Windows toast alerts
@@ -543,6 +553,7 @@ NEXUS/
       qa.py              passive website QA scanner
       marketdata.py      Yahoo Finance quotes, bars, indicators
       backtest.py        backtest engine
+      trade_journal.py   FIFO round-trip analytics and trade journal storage
       trading.py         simulator, Alpaca brokers, risk engine, auto-trader
     data/nexus.db        (created on first run; git-ignored)
     data/.gitkeep        (keeps the runtime data directory in packages)

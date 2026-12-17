@@ -412,6 +412,7 @@ RESTORE_TABLES = (
     "security_findings",
     "trading_orders",
     "trading_events",
+    "trading_journal",
     "qa_scans",
     "alert_rules",
     "alert_events",

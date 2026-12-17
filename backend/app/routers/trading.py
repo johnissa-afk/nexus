@@ -3,10 +3,10 @@
 import asyncio
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from .. import marketdata, trading
+from .. import marketdata, trade_journal, trading
 
 router = APIRouter(tags=["trading"])
 
@@ -88,6 +88,12 @@ class AutoConfigBody(BaseModel):
 class AutoEnableBody(BaseModel):
     authorized: bool = False
     confirm: str = Field(default="", max_length=40)
+
+
+class JournalBody(BaseModel):
+    note: str = Field(default="", max_length=trade_journal.MAX_NOTE)
+    tags: list[str] = Field(default_factory=list, max_length=trade_journal.MAX_TAGS)
+    rating: int | None = Field(default=None, ge=1, le=5)
 
 
 @router.get("/api/trading/orders")
@@ -269,3 +275,44 @@ async def trading_auto_enable(request: AutoEnableBody):
 async def trading_auto_disable():
     trading.disable_auto("user request")
     return trading.auto_state()
+
+
+@router.get("/api/trading/analytics")
+async def trading_analytics(
+    broker: Literal["all", "sim", "alpaca_paper", "alpaca_live"] = "all",
+    days: int = Query(default=0, ge=0, le=3650),
+):
+    return await asyncio.to_thread(trade_journal.analytics, broker, days)
+
+
+@router.get("/api/trading/journal")
+async def trading_journal(
+    broker: Literal["all", "sim", "alpaca_paper", "alpaca_live"] = "all",
+    days: int = Query(default=0, ge=0, le=3650),
+    symbol: str | None = None,
+    tag: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    return await asyncio.to_thread(
+        trade_journal.journal, broker, days, symbol, tag, limit
+    )
+
+
+@router.put("/api/trading/journal/{trade_key}")
+async def trading_journal_save(trade_key: str, request: JournalBody):
+    try:
+        return await asyncio.to_thread(
+            trade_journal.save_journal_entry,
+            trade_key,
+            request.note,
+            request.tags,
+            request.rating,
+        )
+    except ValueError as error:
+        raise _bad_request(error)
+
+
+@router.delete("/api/trading/journal/{trade_key}")
+async def trading_journal_delete(trade_key: str):
+    removed = await asyncio.to_thread(trade_journal.delete_journal_entry, trade_key)
+    return {"ok": True, "removed": removed}

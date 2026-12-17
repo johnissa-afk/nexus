@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import psutil
 
-from . import alerts, backtest, marketdata, notifications
+from . import alerts, backtest, marketdata, notifications, trade_journal
 from .db import DB_PATH, connection
 
 NY = ZoneInfo("America/New_York")
@@ -118,7 +118,9 @@ CREATE TABLE IF NOT EXISTS trading_orders (
     status          TEXT NOT NULL,
     broker_order_id TEXT,
     message         TEXT,
-    created_at      TEXT NOT NULL
+    created_at      TEXT NOT NULL,
+    fill_price      REAL,
+    filled_at       TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_trading_orders_day ON trading_orders (broker, created_at);
@@ -193,6 +195,17 @@ def _today() -> str:
 def init_db() -> None:
     with connection() as conn:
         conn.executescript(SCHEMA)
+        conn.executescript(trade_journal.SCHEMA)
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(trading_orders)")
+        }
+
+        for name, column_type in (("fill_price", "REAL"), ("filled_at", "TEXT")):
+            if name not in columns:
+                conn.execute(
+                    f"ALTER TABLE trading_orders ADD COLUMN {name} {column_type}"
+                )
+
         conn.execute(
             "INSERT OR IGNORE INTO trading_sim_account (id, cash) VALUES (1, ?)",
             (float(os.getenv("SIM_STARTING_CASH", "10000")),),
@@ -507,6 +520,7 @@ class SimBroker:
                 client_order_id=f"nx-sim-{uuid.uuid4().hex[:20]}", broker="sim", source="sim-exit",
                 symbol=position["symbol"], asset="stock", side=side, intent="close", qty=abs(qty),
                 order_type="market", ref_price=exit_price, status="filled",
+                fill_price=exit_price, filled_at=_now(),
                 message=f"Simulated {why} hit at {exit_price:.2f}",
             )
             log_event("info", f"Sim {why} closed {position['symbol']} at {exit_price:.2f}")
@@ -650,7 +664,14 @@ class AlpacaBroker:
 
         legs = data.get("legs") or []
         legs_ok = (not needs_stop) or any((leg.get("order_type") or leg.get("type")) == "stop" for leg in legs)
-        return {"id": data.get("id"), "status": data.get("status", "submitted"), "legs_ok": legs_ok}
+        filled = data.get("filled_avg_price")
+        return {
+            "id": data.get("id"),
+            "status": data.get("status", "submitted"),
+            "legs_ok": legs_ok,
+            "fill_price": _f(filled) if filled not in (None, "") else None,
+            "filled_at": data.get("filled_at") or None,
+        }
 
     async def cancel_order(self, order_id: str) -> bool:
         try:
@@ -666,18 +687,31 @@ class AlpacaBroker:
         for item in open_orders:
             await self.cancel_order(item["id"])
 
-        data = await self._request("DELETE", f"/v2/positions/{symbol}")
-        return {"id": (data or {}).get("id"), "status": (data or {}).get("status", "submitted")}
+        data = await self._request("DELETE", f"/v2/positions/{symbol}") or {}
+        price = data.get("filled_avg_price")
+        return {
+            "id": data.get("id"),
+            "status": data.get("status", "submitted"),
+            "price": _f(price) if price not in (None, "") else None,
+            "filled_at": data.get("filled_at") or None,
+        }
 
     async def flatten(self) -> list[dict]:
         data = await self._request("DELETE", "/v2/positions", params={"cancel_orders": "true"})
         return data or []
 
-    async def order_status(self, order_id: str) -> str | None:
+    async def order_status(self, order_id: str) -> dict | None:
         try:
-            return (await self._request("GET", f"/v2/orders/{order_id}")).get("status")
+            data = await self._request("GET", f"/v2/orders/{order_id}")
         except BrokerError:
             return None
+
+        price = data.get("filled_avg_price")
+        return {
+            "status": data.get("status"),
+            "fill_price": _f(price) if price not in (None, "") else None,
+            "filled_at": data.get("filled_at") or None,
+        }
 
 
 _BROKERS = {"sim": SimBroker(), "alpaca_paper": AlpacaBroker("paper"), "alpaca_live": AlpacaBroker("live")}
@@ -1194,7 +1228,13 @@ async def submit_order(body: dict, source: str = "manual", confirm: str = "") ->
             _alert("Order rejected by broker", f"{order['symbol']}: {error}")
             raise OrderRejected([str(error)], ledger_id)
 
-        update_order(ledger_id, status=result["status"], broker_order_id=result["id"])
+        updates = {"status": result["status"], "broker_order_id": result["id"]}
+
+        if result.get("fill_price") is not None:
+            updates["fill_price"] = result["fill_price"]
+            updates["filled_at"] = result.get("filled_at") or _now()
+
+        update_order(ledger_id, **updates)
         needs_stop = order["intent"] == "open" and order["asset"] == "stock"
 
         if needs_stop and not result["legs_ok"]:
@@ -1244,7 +1284,16 @@ async def close_position(symbol: str) -> dict:
             engage_kill(f"Close of {symbol} failed")
             raise OrderRejected([str(error)], ledger_id)
 
-        update_order(ledger_id, status=result.get("status", "submitted"), broker_order_id=result.get("id"))
+        updates = {
+            "status": result.get("status", "submitted"),
+            "broker_order_id": result.get("id"),
+        }
+
+        if result.get("price") is not None:
+            updates["fill_price"] = result["price"]
+            updates["filled_at"] = result.get("filled_at") or _now()
+
+        update_order(ledger_id, **updates)
         log_event("info", f"Closed {symbol} on {broker.name}.")
         _alert(
             "Position closed",
@@ -1284,12 +1333,27 @@ async def refresh_ledger() -> None:
             "ORDER BY id DESC LIMIT 10", (broker.name,)).fetchall()
 
     for row in rows:
-        status = await broker.order_status(row["broker_order_id"])
+        result = await broker.order_status(row["broker_order_id"])
+
+        if isinstance(result, dict):
+            status = result.get("status")
+            fill_price = result.get("fill_price")
+            filled_at = result.get("filled_at")
+        else:
+            status, fill_price, filled_at = result, None, None
 
         if not status or status == row["status"]:
             continue
 
-        update_order(row["id"], status=status)
+        updates = {"status": status}
+
+        if fill_price is not None:
+            updates["fill_price"] = fill_price
+            updates["filled_at"] = filled_at or _now()
+        elif status == "filled":
+            updates["filled_at"] = filled_at or _now()
+
+        update_order(row["id"], **updates)
 
         if status in TERMINAL_ORDER_STATUSES:
             detail = (

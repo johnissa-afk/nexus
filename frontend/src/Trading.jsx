@@ -9,7 +9,9 @@ import {
 
 import { apiFetch } from './api'
 
-const TABS = ['MARKET', 'TRADE', 'AUTO', 'BACKTEST', 'RISK & MODE']
+const TABS = ['MARKET', 'TRADE', 'AUTO', 'BACKTEST', 'ANALYTICS', 'JOURNAL', 'RISK & MODE']
+const BROKER_LABEL = { all: 'ALL BROKERS', sim: 'SIMULATOR', alpaca_paper: 'ALPACA PAPER', alpaca_live: 'ALPACA LIVE' }
+const PERIODS = [['0', 'All time'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], ['365', 'Last year']]
 const AUTO_PARAM_DEFAULTS = {
   sma_cross: { fast: 20, slow: 50 },
   sma_trend: { fast: 20, slow: 50, trend: 200 },
@@ -51,6 +53,29 @@ const put = (path, body) =>
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   })
+
+const del = path => api(path, { method: 'DELETE' })
+
+const hold = seconds => {
+  if (seconds == null) return '—'
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m`
+  if (seconds < 86400) return `${(seconds / 3600).toFixed(1)}h`
+  return `${(seconds / 86400).toFixed(1)}d`
+}
+
+const when = value =>
+  value == null ? '—' : new Date(value).toLocaleString(undefined, {
+    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+  })
+
+function query(params) {
+  const search = new URLSearchParams()
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== '' && value != null) search.set(key, value)
+  })
+  const text = search.toString()
+  return text ? `?${text}` : ''
+}
 
 function Field({ label, children }) {
   return (
@@ -199,6 +224,8 @@ export default function Trading() {
       {tab === 'TRADE' && <Trade status={status} run={run} setError={setError} />}
       {tab === 'AUTO' && <Auto status={status} run={run} refresh={refresh} />}
       {tab === 'BACKTEST' && <Backtest />}
+      {tab === 'ANALYTICS' && <Analytics />}
+      {tab === 'JOURNAL' && <Journal />}
       {tab === 'RISK & MODE' && <RiskMode status={status} run={run} />}
 
       <div className="monitor-foot">
@@ -1112,6 +1139,360 @@ function RiskMode({ status, run }) {
           ]}
         />
       </article>
+    </>
+  )
+}
+
+/* ------------------------------------------------------------- ANALYTICS */
+
+function BrokerPeriod({ broker, setBroker, days, setDays }) {
+  return (
+    <>
+      <Field label="BROKER">
+        <select value={broker} onChange={e => setBroker(e.target.value)}>
+          {Object.entries(BROKER_LABEL).map(([value, label]) => (
+            <option key={value} value={value}>{label}</option>
+          ))}
+        </select>
+      </Field>
+      <Field label="PERIOD">
+        <select value={days} onChange={e => setDays(e.target.value)}>
+          {PERIODS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </Field>
+    </>
+  )
+}
+
+function Analytics() {
+  const [broker, setBroker] = useState('all')
+  const [days, setDays] = useState('0')
+  const [data, setData] = useState(null)
+  const [error, setError] = useState(null)
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    setBusy(true)
+    try {
+      setData(await api(`/api/trading/analytics${query({ broker, days })}`))
+      setError(null)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }, [broker, days])
+
+  useEffect(() => { load() }, [load])
+
+  const m = data?.metrics
+  const curve = data?.equity_curve ?? []
+
+  const breakdown = (title, eyebrow, labelKey, groupKey) => (
+    <article className="panel" key={groupKey}>
+      <div className="panel-head"><div><span className="eyebrow">{eyebrow}</span><h3>{title}</h3></div></div>
+      <Table
+        empty="No closed trades yet."
+        rows={(data?.[groupKey] ?? []).map((row, index) => ({ ...row, key: index }))}
+        columns={[
+          { label: labelKey.toUpperCase(), w: '1.4fr', render: row => <b>{row[labelKey]}</b> },
+          { label: 'TRADES', w: '.6fr', render: row => row.trades },
+          { label: 'WIN %', w: '.7fr', render: row => `${row.win_rate_pct}%` },
+          { label: 'NET P&L', w: '1fr', cls: row => tone(row.net_pnl), render: row => money(row.net_pnl) }
+        ]}
+      />
+    </article>
+  )
+
+  return (
+    <>
+      <article className="panel">
+        <div className="panel-head">
+          <div><span className="eyebrow">PERFORMANCE</span><h3>Realized analytics</h3></div>
+          <button type="button" className="ghost-btn" onClick={load} disabled={busy}>
+            <RefreshCw size={12} /> {busy ? 'LOADING...' : 'REFRESH'}
+          </button>
+        </div>
+        <div className="tr-form">
+          <BrokerPeriod broker={broker} setBroker={setBroker} days={days} setDays={setDays} />
+        </div>
+        {data?.note && <p className="muted tr-note">{data.note}</p>}
+      </article>
+
+      {error && <div className="health-banner red sec-gap"><TriangleAlert size={16} /> <span>{error}</span></div>}
+
+      {!m ? (
+        <div className="sec-empty">{busy ? 'Loading analytics...' : 'No analytics yet.'}</div>
+      ) : (
+        <>
+          <div className="monitor-metrics">
+            <article className="monitor-metric">
+              <span>NET REALIZED P&amp;L</span>
+              <strong className={tone(m.net_pnl)}>{money(m.net_pnl)}</strong>
+              <small>{m.trades} closed trades · gross of fees</small>
+            </article>
+            <article className="monitor-metric">
+              <span>WIN RATE</span>
+              <strong>{m.trades ? `${m.win_rate_pct}%` : '—'}</strong>
+              <small>{m.wins}W / {m.losses}L{m.scratches ? ` / ${m.scratches} flat` : ''}</small>
+            </article>
+            <article className="monitor-metric">
+              <span>PROFIT FACTOR</span>
+              <strong>{m.profit_factor == null ? '—' : num(m.profit_factor)}</strong>
+              <small>{m.profit_factor == null && m.gross_profit > 0
+                ? 'No losing trades'
+                : `Gross +${num(m.gross_profit)} / −${num(m.gross_loss)}`}</small>
+            </article>
+            <article className="monitor-metric">
+              <span>EXPECTANCY / TRADE</span>
+              <strong className={tone(m.expectancy)}>{money(m.expectancy)}</strong>
+              <small>Avg win {money(m.avg_win)} · avg loss {money(m.avg_loss)}</small>
+            </article>
+            <article className="monitor-metric">
+              <span>MAX DRAWDOWN</span>
+              <strong className="red">{money(m.max_drawdown)}</strong>
+              <small>Peak-to-trough on realized P&amp;L</small>
+            </article>
+            <article className="monitor-metric">
+              <span>AVG R MULTIPLE</span>
+              <strong className={tone(m.avg_r)}>{m.avg_r == null ? '—' : num(m.avg_r)}</strong>
+              <small>{m.r_trades} trades with a recorded stop</small>
+            </article>
+            <article className="monitor-metric">
+              <span>AVG HOLD</span>
+              <strong>{hold(m.avg_hold_seconds)}</strong>
+              <small>Largest win {money(m.largest_win)} · loss {money(m.largest_loss)}</small>
+            </article>
+            <article className="monitor-metric">
+              <span>ESTIMATED TRADES</span>
+              <strong className={m.estimated_trades ? 'amber' : ''}>{m.estimated_trades}</strong>
+              <small>{data.open_lots} open lot(s) not yet closed</small>
+            </article>
+          </div>
+
+          <article className="panel">
+            <div className="panel-head"><div><span className="eyebrow">EQUITY CURVE</span><h3>Cumulative realized P&amp;L</h3></div></div>
+            {curve.length ? (
+              <ResponsiveContainer width="100%" height={230}>
+                <LineChart data={curve}>
+                  <CartesianGrid stroke="#16233a" strokeDasharray="3 3" />
+                  <XAxis dataKey="index" stroke="#6f8399" fontSize={10} />
+                  <YAxis stroke="#6f8399" fontSize={10} tickFormatter={value => `$${Number(value).toFixed(0)}`} />
+                  <Tooltip
+                    contentStyle={{ background: '#0b1220', border: '1px solid #1d2b3d' }}
+                    labelFormatter={index => `Trade #${index}`}
+                    formatter={value => [money(value), 'Cumulative P&L']}
+                  />
+                  <Line type="monotone" dataKey="cumulative" stroke="#60d7ec" strokeWidth={2} dot={false} />
+                </LineChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="sec-empty">Close a trade to build the realized equity curve.</div>
+            )}
+          </article>
+
+          <div className="monitor-grid">
+            {breakdown('By symbol', 'BREAKDOWN', 'symbol', 'by_symbol')}
+            {breakdown('By month', 'BREAKDOWN', 'month', 'by_month')}
+            {breakdown('By entry source', 'BREAKDOWN', 'source', 'by_source')}
+            {breakdown('By direction', 'BREAKDOWN', 'direction', 'by_direction')}
+            {breakdown('By broker', 'BREAKDOWN', 'broker', 'by_broker')}
+            {m && (data.by_tag ?? []).length > 0 && breakdown('By journal tag', 'BREAKDOWN', 'tag', 'by_tag')}
+          </div>
+        </>
+      )}
+    </>
+  )
+}
+
+/* ----------------------------------------------------------- TRADE JOURNAL */
+
+function Journal() {
+  const [broker, setBroker] = useState('all')
+  const [days, setDays] = useState('0')
+  const [symbol, setSymbol] = useState('')
+  const [tag, setTag] = useState('')
+  const [data, setData] = useState(null)
+  const [error, setError] = useState(null)
+  const [notice, setNotice] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [selectedKey, setSelectedKey] = useState(null)
+  const [note, setNote] = useState('')
+  const [tagsText, setTagsText] = useState('')
+  const [rating, setRating] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const load = useCallback(async () => {
+    setBusy(true)
+    try {
+      setData(await api(`/api/trading/journal${query({ broker, days, symbol: symbol.trim(), tag })}`))
+      setError(null)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }, [broker, days, symbol, tag])
+
+  useEffect(() => { load() }, [load])
+
+  useEffect(() => {
+    if (!selectedKey || !data) return
+    const list = data.trades ?? []
+    if (!list.some(trade => trade.trade_key === selectedKey)) setSelectedKey(null)
+  }, [data, selectedKey])
+
+  const trades = data?.trades ?? []
+  const selected = trades.find(trade => trade.trade_key === selectedKey)
+
+  function edit(trade) {
+    setSelectedKey(trade.trade_key)
+    setNote(trade.note || '')
+    setTagsText((trade.tags || []).join(', '))
+    setRating(trade.rating == null ? '' : String(trade.rating))
+    setNotice(null)
+    setError(null)
+  }
+
+  async function save() {
+    if (!selectedKey) return
+    setSaving(true)
+    setError(null)
+    setNotice(null)
+    try {
+      await put(`/api/trading/journal/${encodeURIComponent(selectedKey)}`, {
+        note,
+        tags: tagsText.split(',').map(value => value.trim()).filter(Boolean),
+        rating: rating === '' ? null : Number(rating)
+      })
+      await load()
+      setNotice(`Journal saved for ${selected?.symbol ?? 'trade'}.`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function remove() {
+    if (!selectedKey) return
+    setSaving(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const key = selectedKey
+      await del(`/api/trading/journal/${encodeURIComponent(key)}`)
+      setSelectedKey(null)
+      setNote('')
+      setTagsText('')
+      setRating('')
+      await load()
+      setNotice('Journal entry deleted.')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <>
+      <article className="panel">
+        <div className="panel-head">
+          <div><span className="eyebrow">REVIEW</span><h3>Trade journal</h3></div>
+          <button type="button" className="ghost-btn" onClick={load} disabled={busy}>
+            <RefreshCw size={12} /> {busy ? 'LOADING...' : 'REFRESH'}
+          </button>
+        </div>
+        <div className="tr-form">
+          <BrokerPeriod broker={broker} setBroker={setBroker} days={days} setDays={setDays} />
+          <Field label="SYMBOL">
+            <input value={symbol} onChange={e => setSymbol(e.target.value)} placeholder="All symbols" spellCheck="false" />
+          </Field>
+          <Field label="TAG">
+            <select value={tag} onChange={e => setTag(e.target.value)}>
+              <option value="">All tags</option>
+              {(data?.tags ?? []).map(name => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </Field>
+        </div>
+        {data?.note && <p className="muted tr-note">{data.note}</p>}
+      </article>
+
+      {error && <div className="health-banner red sec-gap"><TriangleAlert size={16} /> <span>{error}</span></div>}
+      {notice && <div className="health-banner green sec-gap"><CircleCheck size={16} /> <span>{notice}</span></div>}
+
+      <article className="panel">
+        <div className="panel-head">
+          <div><span className="eyebrow">CLOSED TRADES</span><h3>Round trips from the ledger</h3></div>
+          <span className="muted">{data ? `${trades.length} of ${data.total} shown` : 'Loading...'}</span>
+        </div>
+        <Table
+          empty="No closed trades match these filters."
+          rows={trades.map(trade => ({ ...trade, key: trade.trade_key }))}
+          columns={[
+            { label: 'EXIT', w: '1.3fr', render: t => when(t.exit_at) },
+            { label: 'SYMBOL', w: '.8fr', render: t => <b>{t.symbol}</b> },
+            { label: 'DIR', w: '.6fr', cls: t => (t.direction === 'long' ? 'green' : 'amber'), render: t => t.direction.toUpperCase() },
+            { label: 'QTY', w: '.5fr', render: t => t.qty },
+            { label: 'ENTRY PX', w: '.8fr', render: t => num(t.entry_price, t.entry_price < 1 ? 4 : 2) },
+            { label: 'EXIT PX', w: '.8fr', render: t => num(t.exit_price, t.exit_price < 1 ? 4 : 2) },
+            { label: 'P&L', w: '1.2fr', cls: t => tone(t.pnl), render: t => `${money(t.pnl)} (${num(t.pnl_pct)}%)` },
+            { label: 'R', w: '.5fr', cls: t => tone(t.r_multiple), render: t => (t.r_multiple == null ? '—' : num(t.r_multiple)) },
+            { label: 'HOLD', w: '.6fr', render: t => hold(t.hold_seconds) },
+            { label: 'JOURNAL', w: '1.5fr', render: t => (t.has_note
+              ? [t.rating != null ? `${t.rating}/5` : null, (t.tags || []).join(', '), t.note ? 'note' : null].filter(Boolean).join(' · ')
+              : '—') },
+            { label: '', w: '.8fr', render: t => (
+              <button type="button" className="ghost-btn" onClick={() => edit(t)}>
+                {t.trade_key === selectedKey ? 'EDITING' : 'OPEN'}
+              </button>
+            ) }
+          ]}
+        />
+      </article>
+
+      {selected && (
+        <article className="panel">
+          <div className="panel-head">
+            <div>
+              <span className="eyebrow">JOURNAL ENTRY</span>
+              <h3>{selected.symbol} · {selected.direction.toUpperCase()} · {money(selected.pnl)}</h3>
+            </div>
+            <span className="muted">
+              {when(selected.entry_at)} → {selected.exit_at ? when(selected.exit_at) : '—'}
+              {selected.estimated ? ' · ESTIMATED P&L' : ''}
+            </span>
+          </div>
+          <div className="tr-journal-form">
+            <Field label="NOTE">
+              <textarea
+                rows={4}
+                maxLength={2000}
+                value={note}
+                onChange={e => setNote(e.target.value)}
+                placeholder="Setup, entry and exit reasoning, what to repeat or avoid."
+              />
+            </Field>
+            <Field label="TAGS (COMMA SEPARATED)">
+              <input value={tagsText} onChange={e => setTagsText(e.target.value)} placeholder="breakout, pullback, mistake" />
+            </Field>
+            <Field label="RATING">
+              <select value={rating} onChange={e => setRating(e.target.value)}>
+                <option value="">Unrated</option>
+                {[1, 2, 3, 4, 5].map(value => <option key={value} value={value}>{value} / 5</option>)}
+              </select>
+            </Field>
+          </div>
+          <div className="tr-actions">
+            <button type="button" className="ghost-btn" onClick={save} disabled={saving}>
+              {saving ? 'SAVING...' : 'SAVE JOURNAL'}
+            </button>
+            <button type="button" className="ghost-btn" onClick={remove} disabled={saving}>DELETE ENTRY</button>
+            <button type="button" className="ghost-btn" onClick={() => setSelectedKey(null)}>CANCEL</button>
+          </div>
+        </article>
+      )}
     </>
   )
 }
