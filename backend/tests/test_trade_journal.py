@@ -193,6 +193,30 @@ def test_brokers_never_match_each_other(trading_db):
     assert open_lots == 1
 
 
+def test_fractional_quantities_do_not_leave_phantom_lots(trading_db):
+    # 0.1 + 0.2 does not equal 0.3 exactly in binary floating point.
+    order(1, symbol="BTC", asset="crypto", side="buy", qty=0.1, fill_price=100.0)
+    order(2, symbol="BTC", asset="crypto", side="buy", qty=0.2, fill_price=110.0)
+    order(3, symbol="BTC", asset="crypto", side="sell", qty=0.3, intent="close",
+          fill_price=120.0)
+    # A genuinely open fractional remainder is still tracked.
+    order(4, symbol="ETH", asset="crypto", side="buy", qty=0.1, fill_price=10.0)
+    order(5, symbol="ETH", asset="crypto", side="buy", qty=0.2, fill_price=20.0)
+    order(6, symbol="ETH", asset="crypto", side="sell", qty=0.1, intent="close",
+          fill_price=15.0)
+
+    trades, open_lots = trade_journal.build_trades("all")
+
+    btc = [trade for trade in trades if trade["symbol"] == "BTC"]
+    assert [trade["qty"] for trade in btc] == [0.1, 0.2]
+    assert [trade["pnl"] for trade in btc] == [2.0, 2.0]
+    assert sum(trade["qty"] for trade in btc) == pytest.approx(0.3)
+
+    eth = [trade for trade in trades if trade["symbol"] == "ETH"]
+    assert [trade["qty"] for trade in eth] == [0.1]
+    assert open_lots == 1
+
+
 def test_analytics_metrics_and_breakdowns(trading_db):
     _seed_round_trips()
 
@@ -381,6 +405,25 @@ def test_journal_validation(trading_db):
         trade_journal.save_journal_entry("sim:AAPL:1-2", "x" * 2001, [], None)
 
 
+def test_journal_rejects_unknown_trade_keys(trading_db):
+    order(1, symbol="AAPL", side="buy", qty=1, fill_price=100.0)
+    order(2, symbol="AAPL", side="sell", qty=1, fill_price=110.0)
+
+    with pytest.raises(ValueError, match="Unknown trade key"):
+        trade_journal.save_journal_entry("sim:AAPL:1-9", "Wrong exit", [], None)
+
+    with pytest.raises(ValueError, match="Unknown trade key"):
+        trade_journal.save_journal_entry("sim:GHOST:1-2", "No such trade", [], None)
+
+    # Clearing an unknown key stays a harmless no-op and creates no row.
+    cleared = trade_journal.save_journal_entry("sim:GHOST:1-2", "", [], None)
+    assert cleared["updated_at"] is None
+    assert trade_journal.journal("all", 0)["trades"][0]["has_note"] is False
+
+    saved = trade_journal.save_journal_entry("sim:AAPL:1-2", "Real trade", [], None)
+    assert saved["note"] == "Real trade"
+
+
 def test_analytics_and_journal_routes(trading_db, monkeypatch):
     _seed_round_trips()
     monkeypatch.setattr(main.auth, "ENABLED", False)
@@ -421,6 +464,10 @@ def test_analytics_and_journal_routes(trading_db, monkeypatch):
                 "save_bad_tag": await client.put(
                     "/api/trading/journal/sim:AAPL:1-2",
                     json={"note": "x", "tags": ["y" * 25]},
+                ),
+                "save_unknown": await client.put(
+                    "/api/trading/journal/sim:GHOST:1-2",
+                    json={"note": "No such trade", "tags": [], "rating": None},
                 ),
                 "journal_after": await client.get("/api/trading/journal?tag=breakout"),
                 "delete": await client.delete("/api/trading/journal/sim:AAPL:1-2"),
@@ -467,6 +514,10 @@ def test_analytics_and_journal_routes(trading_db, monkeypatch):
     assert results["save_bad_tag"].status_code == 422
     assert results["save_bad_tag"].json()["detail"] == (
         "Tags must be 24 characters or fewer."
+    )
+    assert results["save_unknown"].status_code == 422
+    assert results["save_unknown"].json()["detail"] == (
+        "Unknown trade key; only closed trades can be journalled."
     )
 
     assert results["journal_after"].status_code == 200

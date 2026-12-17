@@ -10,6 +10,7 @@ stop/target legs, are not in the local ledger.
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
@@ -31,6 +32,7 @@ MAX_TAGS = 12
 MAX_TAG_LEN = 24
 MAX_TRADE_KEY = 160
 BROKERS = ("all", "sim", "alpaca_paper", "alpaca_live")
+QTY_EPS = 1e-9
 
 LEDGER_NOTE = (
     "Realized P&L is reconstructed from NEXUS's local order ledger using FIFO "
@@ -116,6 +118,12 @@ def _clean_tags(tags) -> list[str]:
     return cleaned
 
 
+def known_trade_keys(broker: str = "all") -> set[str]:
+    """Trade keys for closed round trips currently derivable from the ledger."""
+    trades, _open_lots = build_trades(broker)
+    return {trade["trade_key"] for trade in trades}
+
+
 def save_journal_entry(
     trade_key: str,
     note: str = "",
@@ -148,6 +156,9 @@ def save_journal_entry(
             "created_at": None,
             "updated_at": None,
         }
+
+    if key not in known_trade_keys("all"):
+        raise ValueError("Unknown trade key; only closed trades can be journalled.")
 
     now = _now()
 
@@ -226,7 +237,7 @@ def build_trades(broker: str = "all") -> tuple[list[dict], int]:
 
         signed = float(row["qty"]) if row["side"] == "buy" else -float(row["qty"])
 
-        if signed == 0:
+        if abs(signed) <= QTY_EPS:
             continue
 
         key = (row["broker"], row["symbol"], row["asset"])
@@ -234,7 +245,11 @@ def build_trades(broker: str = "all") -> tuple[list[dict], int]:
         remaining = signed
         at = row["filled_at"] or row["created_at"]
 
-        while remaining and queue and (queue[0]["qty"] > 0) != (remaining > 0):
+        while (
+            abs(remaining) > QTY_EPS
+            and queue
+            and (queue[0]["qty"] > 0) != (remaining > 0)
+        ):
             lot = queue[0]
             closed = min(abs(lot["qty"]), abs(remaining))
 
@@ -292,13 +307,21 @@ def build_trades(broker: str = "all") -> tuple[list[dict], int]:
                 "estimated": bool(estimated or lot["estimated"]),
             })
 
-            lot["qty"] += closed if lot["qty"] < 0 else -closed
-            remaining += closed if remaining < 0 else -closed
+            lot_left = abs(lot["qty"]) - closed
+            remaining_left = abs(remaining) - closed
+            lot["qty"] = (
+                math.copysign(lot_left, lot["qty"]) if lot_left > QTY_EPS else 0.0
+            )
+            remaining = (
+                math.copysign(remaining_left, remaining)
+                if remaining_left > QTY_EPS
+                else 0.0
+            )
 
             if lot["qty"] == 0:
                 queue.popleft()
 
-        if remaining:
+        if abs(remaining) > QTY_EPS:
             queue.append({
                 "qty": remaining,
                 "price": price,
