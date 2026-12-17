@@ -529,6 +529,7 @@ NEXUS/
         qa.py            QA scan, comparison, summary, and report routes
         security.py      security scan, finding, device, and run history routes
         settings.py      settings export and import routes
+        trading.py       trading status, orders, risk, watchlist, backtest, and auto routes
         trends.py        trend history, capture, and export routes
       db.py              SQLite helpers and database snapshots
       notifications.py   best-effort Windows toast alerts

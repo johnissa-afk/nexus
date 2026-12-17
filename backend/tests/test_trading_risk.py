@@ -543,7 +543,7 @@ def test_auto_config_supports_sma_trend():
 
 
 def test_auto_config_api_accepts_sma_trend():
-    from app.main import AutoConfigBody
+    from app.routers.trading import AutoConfigBody
 
     assert AutoConfigBody(strategy="sma_trend").strategy == "sma_trend"
 
@@ -681,7 +681,7 @@ def test_auto_tick_records_market_block_without_placing_order(monkeypatch):
 
 
 def test_auto_and_backtest_api_accept_market_filter():
-    from app.main import AutoConfigBody, BacktestBody
+    from app.routers.trading import AutoConfigBody, BacktestBody
 
     auto = AutoConfigBody(market_filter=True, market_symbol="QQQ", market_sma=150)
     assert (auto.market_filter, auto.market_symbol, auto.market_sma) == (True, "QQQ", 150)
