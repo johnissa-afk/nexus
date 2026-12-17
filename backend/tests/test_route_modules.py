@@ -51,7 +51,10 @@ def _route_methods(router) -> set[tuple[str, str]]:
 
 
 def test_health_router_owns_health_and_reports_app_metadata():
-    assert _route_methods(health.router) == {("GET", "/api/health")}
+    assert _route_methods(health.router) == {
+        ("GET", "/api/health"),
+        ("GET", "/health"),
+    }
     assert asyncio.run(health.health()) == {
         "status": "online",
         "app": main.APP_NAME,
@@ -108,6 +111,24 @@ def test_health_route_is_reachable_through_the_app(monkeypatch):
         "app": main.APP_NAME,
         "version": main.APP_VERSION,
     }
+
+
+def test_bare_health_probe_answers_without_sign_in(monkeypatch):
+    monkeypatch.setattr(main.auth, "ENABLED", True)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
+
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as client:
+            return await client.get("/health")
+
+    response = asyncio.run(scenario())
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    assert "/health" not in main.app.openapi()["paths"]
 
 
 def test_notification_routes_are_reachable_through_the_app(monkeypatch):

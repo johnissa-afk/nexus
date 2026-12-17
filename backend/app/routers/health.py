@@ -14,3 +14,9 @@ async def health():
         "app": APP_NAME,
         "version": APP_VERSION,
     }
+
+
+@router.get("/health", include_in_schema=False)
+async def health_probe():
+    """Unauthenticated liveness probe for local tools (e.g. opencode)."""
+    return {"status": "ok"}
