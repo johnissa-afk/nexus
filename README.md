@@ -520,6 +520,7 @@ NEXUS/
         backup.py        backup status, verify, create, download, restore routes
         notifications.py notification history, settings, test, clear routes
         alerts.py        alert rule CRUD and event history routes
+        briefing.py      combined daily briefing route
         settings.py      settings export and import routes
         trends.py        trend history, capture, and export routes
       db.py              SQLite helpers and database snapshots

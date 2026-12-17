@@ -29,6 +29,7 @@ from . import (
 from .meta import APP_NAME, APP_VERSION
 from .routers import alerts as alert_routes
 from .routers import backup as backup_routes
+from .routers import briefing as briefing_routes
 from .routers import health as health_routes
 from .routers import notifications as notification_routes
 from .routers import settings as settings_routes
@@ -1699,7 +1700,6 @@ async def ai_probe():
     return await _ai_status_payload(force=True)
 
 
-@app.get("/api/briefing")
 async def _briefing_data(trade_timeout: float = 8) -> dict:
     security_data, automation_stats, next_job, qa_scans = await asyncio.gather(
         asyncio.to_thread(security.overview),
@@ -1976,9 +1976,7 @@ async def _system_prompt_with_context() -> tuple[str, bool]:
     return f"{SYSTEM_PROMPT}\n\n{context}", True
 
 
-@app.get("/api/briefing")
-async def daily_briefing():
-    return await _briefing_data()
+app.include_router(briefing_routes.create_router(_briefing_data))
 
 
 @app.get("/api/monitor")
