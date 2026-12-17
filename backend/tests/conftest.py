@@ -10,10 +10,16 @@ import sys
 import tempfile
 from pathlib import Path
 
+import dotenv
 import pytest
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
+
+# Tests must never read the developer's backend/.env (real API keys, Tailscale
+# hostnames, NEXUS_COOKIE_SECURE=true, ...). app.main calls load_dotenv() when it
+# is imported, so swap in a no-op before any app module loads.
+dotenv.load_dotenv = lambda *args, **kwargs: False
 
 _TEST_ROOT = Path(tempfile.mkdtemp(prefix="nexus-tests-"))
 os.environ["NEXUS_DB_PATH"] = str(_TEST_ROOT / "nexus.db")
