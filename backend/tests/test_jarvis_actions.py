@@ -120,6 +120,7 @@ def test_chat_shows_confirmed_action_result_when_the_model_is_down(monkeypatch):
     _authorized_job()
     db.init_db()
     db.backup_database(db.BACKUP_DIR / "nexus-jarvis-0002.db")
+    monkeypatch.setattr(main.auth, "ENABLED", False)
     monkeypatch.setattr(main.notifications, "notify", lambda *a, **k: True)
 
     async def prompt():
@@ -133,15 +134,26 @@ def test_chat_shows_confirmed_action_result_when_the_model_is_down(monkeypatch):
     monkeypatch.setattr(main, "_system_prompt_with_context", prompt)
     monkeypatch.setattr(main, "_reply_with_fallback", offline)
 
-    body = main.ChatRequest(
-        provider="openai",
-        message="please verify the newest backup",
-        action="backup_verify",
-        confirm="VERIFY",
-    )
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
 
-    result = asyncio.run(main.ai_chat(body))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as client:
+            return await client.post(
+                "/api/ai/chat",
+                json={
+                    "provider": "openai",
+                    "message": "please verify the newest backup",
+                    "action": "backup_verify",
+                    "confirm": "VERIFY",
+                },
+            )
 
+    response = asyncio.run(scenario())
+
+    assert response.status_code == 200
+    result = response.json()
     assert result["action_result"]["action"] == "backup_verify"
     assert "Backup verified" in result["reply"]
     assert result["model"] == "nexus-action"

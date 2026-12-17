@@ -23,10 +23,12 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from . import (
-    alerts, auth, automations, db, jarvis_actions, marketdata, monitor,
+    alerts, auth, automations, db, marketdata, monitor,
     notifications, oui, providers, qa, runtime, security, trading, trends,
 )
 from .meta import APP_NAME, APP_VERSION
+from .providers import ProviderFailure
+from .routers import ai as ai_routes
 from .routers import alerts as alert_routes
 from .routers import backup as backup_routes
 from .routers import briefing as briefing_routes
@@ -222,13 +224,6 @@ async def _provider_reply(
         payload = response.json()
 
     return payload.get("message", {}).get("content", ""), OLLAMA_MODEL
-
-
-class ProviderFailure(Exception):
-    def __init__(self, provider: str, info: dict):
-        self.provider = provider
-        self.info = info
-        super().__init__(info.get("detail") or info.get("title") or "Provider failed.")
 
 
 async def _reply_with_fallback(
@@ -1307,17 +1302,6 @@ async def webauthn_login_verify(body: WebAuthnVerifyBody, response: Response):
     }
 
 
-class ChatRequest(BaseModel):
-    provider: Literal["openai", "ollama", "gemini"] = "ollama"
-    message: str = Field(min_length=1, max_length=12000)
-    conversation_id: str | None = Field(default=None, max_length=64)
-    # Optional confirmed action. The preview endpoint returns the exact phrase.
-    action: str | None = Field(default=None, max_length=40)
-    automation_id: str | None = Field(default=None, max_length=64)
-    target: str | None = Field(default=None, max_length=500)
-    confirm: str | None = Field(default=None, max_length=40)
-
-
 class PortScanRequest(BaseModel):
     target: str = Field(min_length=3, max_length=64)
     authorized: bool = False
@@ -1462,41 +1446,6 @@ class AutomationUpdate(BaseModel):
         default=None, ge=0, le=automations.MAX_RETRIES
     )
     notify_recovery: bool | None = None
-
-
-def _title_from(message: str) -> str:
-    compact = " ".join(message.split())
-
-    if not compact:
-        return "New conversation"
-
-    return compact if len(compact) <= 60 else compact[:57] + "..."
-
-
-def _conversation_payload(
-    system_prompt: str,
-    history: list[dict],
-    message: str,
-) -> list[dict]:
-    conversation: list[dict] = []
-
-    if system_prompt:
-        conversation.append({
-            "role": "system",
-            "content": system_prompt
-        })
-
-    conversation.extend({
-        "role": item["role"],
-        "content": item["content"]
-    } for item in history)
-
-    conversation.append({
-        "role": "user",
-        "content": message
-    })
-
-    return conversation
 
 
 # ------------------------------------------------------ health and backup routes
@@ -1647,15 +1596,17 @@ async def _ai_status_payload(force: bool = False) -> dict:
     }
 
 
-@app.get("/api/ai/status")
-async def ai_status():
-    return await _ai_status_payload()
-
-
-@app.post("/api/ai/probe")
-async def ai_probe():
-    """Force a live check of every engine (used by the REFRESH STATUS button)."""
-    return await _ai_status_payload(force=True)
+app.include_router(
+    ai_routes.create_router(
+        status_payload=lambda force=False: _ai_status_payload(force),
+        reply_with_fallback=lambda provider, messages: _reply_with_fallback(
+            provider, messages
+        ),
+        system_prompt_with_context=lambda: _system_prompt_with_context(),
+        execute_action=lambda preview: _execute_jarvis_action(preview),
+        history_limit=HISTORY_LIMIT,
+    )
+)
 
 
 async def _briefing_data(trade_timeout: float = 8) -> dict:
@@ -1941,141 +1892,6 @@ app.include_router(monitor_routes.router)
 
 
 app.include_router(conversation_routes.router)
-
-
-@app.post("/api/ai/chat")
-async def ai_chat(request: ChatRequest):
-    message = request.message.strip()
-
-    if not message:
-        raise HTTPException(
-            status_code=400,
-            detail="Message cannot be empty."
-        )
-
-    conversation_id = request.conversation_id
-
-    if conversation_id:
-        existing = await asyncio.to_thread(
-            db.get_conversation, conversation_id
-        )
-
-        if existing is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Conversation not found."
-            )
-    else:
-        created = await asyncio.to_thread(
-            db.create_conversation,
-            _title_from(message),
-            request.provider
-        )
-        conversation_id = created["id"]
-
-    history = await asyncio.to_thread(
-        db.get_recent_messages, conversation_id, HISTORY_LIMIT
-    )
-
-    system_prompt, context_used = await _system_prompt_with_context()
-    action_result = None
-
-    if request.action:
-        try:
-            preview = await asyncio.to_thread(
-                jarvis_actions.preview,
-                request.action,
-                request.automation_id,
-                request.target,
-            )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-        if not jarvis_actions.confirmed(preview, request.confirm):
-            raise HTTPException(
-                400,
-                f'Type "{preview["confirm"]}" exactly to confirm this action.',
-            )
-
-        action_result = await _execute_jarvis_action(preview)
-
-    conversation = _conversation_payload(
-        system_prompt, history, message
-    )
-
-    if action_result:
-        conversation.insert(
-            len(conversation) - 1,
-            {
-                "role": "system",
-                "content": (
-                    "A confirmed NEXUS action was just executed. "
-                    f"{action_result['title']}: {action_result['output'][:1500]}"
-                ),
-            },
-        )
-
-    try:
-        reply, model, used_provider, notice = await _reply_with_fallback(
-            request.provider, conversation
-        )
-    except ProviderFailure as failure:
-        if action_result is None:
-            info = failure.info
-            status_code = (
-                429 if info["kind"] in ("quota", "rate_limit")
-                else 503 if info["kind"] in ("config", "network")
-                else 502
-            )
-            label = providers.LABELS.get(failure.provider, failure.provider)
-            raise HTTPException(
-                status_code=status_code,
-                detail=f"{label}: {info['detail']}"
-            ) from failure
-
-        # The confirmed action already ran; never hide its result just because
-        # the conversational model is unavailable.
-        reply = (
-            f"Action completed: {action_result['title']}.\n\n"
-            f"{action_result['output']}"
-        )
-        model = "nexus-action"
-        used_provider = "nexus"
-        notice = "AI provider unavailable; showing the confirmed action result."
-
-    if not reply:
-        raise HTTPException(
-            status_code=502,
-            detail=f"{used_provider} returned an empty response."
-        )
-
-    await asyncio.to_thread(
-        db.add_exchange,
-        conversation_id,
-        message,
-        reply,
-        used_provider,
-        model
-    )
-
-    suggested = (
-        []
-        if action_result
-        else await asyncio.to_thread(jarvis_actions.suggestions, message)
-    )
-
-    return {
-        "provider": used_provider,
-        "requested_provider": request.provider,
-        "fallback": bool(notice),
-        "notice": notice,
-        "context": context_used,
-        "model": model,
-        "reply": reply,
-        "conversation_id": conversation_id,
-        "action_result": action_result,
-        "suggested_actions": suggested,
-    }
 
 
 @app.get("/api/automations")

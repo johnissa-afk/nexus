@@ -25,6 +25,14 @@ FALLBACK_ENABLED = os.getenv(
     "AI_FALLBACK_ENABLED", "true"
 ).strip().lower() not in {"0", "false", "no", "off"}
 
+
+class ProviderFailure(Exception):
+    def __init__(self, provider: str, info: dict):
+        self.provider = provider
+        self.info = info
+        super().__init__(info.get("detail") or info.get("title") or "Provider failed.")
+
+
 _cache: dict | None = None
 _cache_at = 0.0
 _lock = asyncio.Lock()
