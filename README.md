@@ -8,7 +8,7 @@ NEXUS is a local-first dashboard with six active modules:
 5. Trading Intelligence (simulator and Alpaca paper by default; live is opt-in)
 6. System Monitor
 
-## Current milestone (v0.11.0)
+## Current milestone (v0.12.0)
 - React dashboard with all six modules active. Sensitive modules stay behind
   explicit authorization, typed confirmations, or both.
 - FastAPI backend with chat, conversation, telemetry, automation, security, QA,
@@ -376,7 +376,7 @@ All `/api` routes require a signed-in session unless noted.
 - `POST /api/trading/auto/disable` — stop the auto-trader
 - `GET /api/trading/analytics` — realized FIFO metrics, breakdowns, and equity curve (`broker`, `days`)
 - `GET /api/trading/journal` — closed trades with journal notes (`broker`, `days`, `symbol`, `tag`, `limit`)
-- `PUT /api/trading/journal/{trade_key}` — save a note, tags, and a 1-5 rating
+- `PUT /api/trading/journal/{trade_key}` — save a note, tags, and a 1-5 rating for a closed trade
 - `DELETE /api/trading/journal/{trade_key}` — delete a journal entry
 
 **Backtest strategies** (each run uses the auto-trader's managed mechanics)
