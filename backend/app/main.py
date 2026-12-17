@@ -32,6 +32,7 @@ from .routers import backup as backup_routes
 from .routers import briefing as briefing_routes
 from .routers import conversations as conversation_routes
 from .routers import health as health_routes
+from .routers import jarvis as jarvis_routes
 from .routers import monitor as monitor_routes
 from .routers import notifications as notification_routes
 from .routers import settings as settings_routes
@@ -1333,13 +1334,6 @@ class DeviceUpdate(BaseModel):
     tags: list[str] | None = Field(default=None, max_length=8)
 
 
-class JarvisActionBody(BaseModel):
-    action: str = Field(min_length=1, max_length=40)
-    automation_id: str | None = Field(default=None, max_length=64)
-    target: str | None = Field(default=None, max_length=500)
-    confirm: str = Field(default="", max_length=40)
-
-
 class OrderBody(BaseModel):
     symbol: str = Field(min_length=1, max_length=24)
     asset: Literal["stock", "option"] = "stock"
@@ -1533,26 +1527,6 @@ app.include_router(trend_routes.create_router(_capture_trend))
 # ---------------------------------------------------------- JARVIS actions
 
 
-@app.get("/api/jarvis/actions")
-async def jarvis_action_list():
-    return await asyncio.to_thread(jarvis_actions.list_actions)
-
-
-@app.post("/api/jarvis/actions/preview")
-async def jarvis_action_preview(request: JarvisActionBody):
-    try:
-        preview = await asyncio.to_thread(
-            jarvis_actions.preview,
-            request.action,
-            request.automation_id,
-            request.target,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-
-    return {"preview": preview, "confirmation_required": True}
-
-
 async def _execute_jarvis_action(preview: dict) -> dict:
     action = preview["action"]
     output = ""
@@ -1639,27 +1613,9 @@ async def _execute_jarvis_action(preview: dict) -> dict:
     }
 
 
-@app.post("/api/jarvis/execute")
-async def jarvis_action_execute(request: JarvisActionBody):
-    try:
-        preview = await asyncio.to_thread(
-            jarvis_actions.preview,
-            request.action,
-            request.automation_id,
-            request.target,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-
-    if not jarvis_actions.confirmed(preview, request.confirm):
-        raise HTTPException(
-            400,
-            f'Type "{preview["confirm"]}" exactly to confirm this action.',
-        )
-
-    result = await _execute_jarvis_action(preview)
-    await _capture_trend()
-    return result
+app.include_router(
+    jarvis_routes.create_router(_execute_jarvis_action, _capture_trend)
+)
 
 
 async def _ai_status_payload(force: bool = False) -> dict:

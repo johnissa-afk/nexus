@@ -2,6 +2,7 @@
 
 import asyncio
 
+import httpx
 import pytest
 
 from app import automations, db, jarvis_actions, main
@@ -77,17 +78,29 @@ def test_chat_suggestions_are_explicit_and_conservative():
     assert jarvis_actions.suggestions("what is a network?") == []
 
 
-def test_execute_requires_the_exact_confirmation():
+def test_execute_requires_the_exact_confirmation(monkeypatch):
     job = _authorized_job()
-    body = main.JarvisActionBody(
-        action="automation", automation_id=job["id"], confirm="yes"
-    )
+    monkeypatch.setattr(main.auth, "ENABLED", False)
 
-    with pytest.raises(main.HTTPException) as error:
-        asyncio.run(main.jarvis_action_execute(body))
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
 
-    assert error.value.status_code == 400
-    assert "RUN" in error.value.detail
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as client:
+            return await client.post(
+                "/api/jarvis/execute",
+                json={
+                    "action": "automation",
+                    "automation_id": job["id"],
+                    "confirm": "yes",
+                },
+            )
+
+    response = asyncio.run(scenario())
+
+    assert response.status_code == 400
+    assert "RUN" in response.json()["detail"]
 
 
 def test_confirmed_backup_action_runs_and_returns_output(monkeypatch):

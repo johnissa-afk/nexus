@@ -522,6 +522,7 @@ NEXUS/
         alerts.py        alert rule CRUD and event history routes
         briefing.py      combined daily briefing route
         conversations.py conversation history, detail, and delete routes
+        jarvis.py        JARVIS action list, preview, and execute routes
         monitor.py       system monitor snapshot, history, and thresholds routes
         settings.py      settings export and import routes
         trends.py        trend history, capture, and export routes
