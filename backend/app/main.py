@@ -30,6 +30,7 @@ from .meta import APP_NAME, APP_VERSION
 from .routers import alerts as alert_routes
 from .routers import backup as backup_routes
 from .routers import briefing as briefing_routes
+from .routers import conversations as conversation_routes
 from .routers import health as health_routes
 from .routers import monitor as monitor_routes
 from .routers import notifications as notification_routes
@@ -1983,40 +1984,7 @@ app.include_router(briefing_routes.create_router(_briefing_data))
 app.include_router(monitor_routes.router)
 
 
-@app.get("/api/conversations")
-async def conversations():
-    items = await asyncio.to_thread(db.list_conversations)
-    return {"conversations": items}
-
-
-@app.get("/api/conversations/{conversation_id}")
-async def conversation(conversation_id: str):
-    data = await asyncio.to_thread(
-        db.get_conversation, conversation_id
-    )
-
-    if data is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Conversation not found."
-        )
-
-    return data
-
-
-@app.delete("/api/conversations/{conversation_id}")
-async def delete_conversation(conversation_id: str):
-    deleted = await asyncio.to_thread(
-        db.delete_conversation, conversation_id
-    )
-
-    if not deleted:
-        raise HTTPException(
-            status_code=404,
-            detail="Conversation not found."
-        )
-
-    return {"deleted": True, "id": conversation_id}
+app.include_router(conversation_routes.router)
 
 
 @app.post("/api/ai/chat")
