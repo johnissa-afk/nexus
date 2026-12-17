@@ -1,6 +1,5 @@
 import asyncio
 import ipaddress
-import json
 import logging
 import os
 import time
@@ -25,13 +24,14 @@ from pydantic import BaseModel, Field
 
 from . import (
     alerts, auth, automations, db, jarvis_actions, marketdata, monitor,
-    notifications, oui, providers, qa, runtime, security, settings, trading, trends,
+    notifications, oui, providers, qa, runtime, security, trading, trends,
 )
 from .meta import APP_NAME, APP_VERSION
 from .routers import alerts as alert_routes
 from .routers import backup as backup_routes
 from .routers import health as health_routes
 from .routers import notifications as notification_routes
+from .routers import settings as settings_routes
 from .routers import trends as trend_routes
 
 logger = logging.getLogger("nexus")
@@ -1330,12 +1330,6 @@ class DeviceUpdate(BaseModel):
     tags: list[str] | None = Field(default=None, max_length=8)
 
 
-class SettingsImportBody(BaseModel):
-    settings: dict
-    include_secrets: bool = False
-    confirm: str = Field(default="", max_length=40)
-
-
 class JarvisActionBody(BaseModel):
     action: str = Field(min_length=1, max_length=40)
     automation_id: str | None = Field(default=None, max_length=64)
@@ -1522,34 +1516,7 @@ app.include_router(notification_routes.router)
 # ------------------------------------------------------ settings portability
 
 
-@app.get("/api/settings/export")
-async def settings_export(include_secrets: bool = False):
-    data = await asyncio.to_thread(settings.export_settings, include_secrets)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return JSONResponse(
-        data,
-        headers={
-            "Content-Disposition": f'attachment; filename="nexus-settings-{stamp}.json"'
-        },
-    )
-
-
-@app.post("/api/settings/import")
-async def settings_import(request: SettingsImportBody):
-    if request.confirm.strip().upper() != "IMPORT":
-        raise HTTPException(400, 'Type "IMPORT" to confirm.')
-
-    if len(json.dumps(request.settings)) > 2_000_000:
-        raise HTTPException(400, "That settings file is too large.")
-
-    try:
-        result = await asyncio.to_thread(
-            settings.import_settings, request.settings, request.include_secrets
-        )
-    except ValueError as error:
-        raise HTTPException(422, str(error)) from error
-
-    return result
+app.include_router(settings_routes.router)
 
 
 # ---------------------------------------------------------- alerts + trends
