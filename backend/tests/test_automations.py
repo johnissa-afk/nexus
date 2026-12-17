@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime, timezone
 
+import httpx
 import pytest
 
 from app import automations, db, main, security
@@ -321,14 +322,27 @@ def test_retry_reruns_a_failed_job(monkeypatch):
     automations.finish_run(failed, "error", None, "boom")
 
     monkeypatch.setattr(main, "AUTOMATIONS_ENABLED", True)
+    monkeypatch.setattr(main.auth, "ENABLED", False)
 
     async def fake_action(_job):
         return "recovered"
 
     monkeypatch.setattr(main, "_run_action", fake_action)
 
-    result = asyncio.run(main.retry_automation_run(job["id"], failed))
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
 
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as client:
+            return await client.post(
+                f"/api/automations/{job['id']}/runs/{failed}/retry"
+            )
+
+    response = asyncio.run(scenario())
+
+    assert response.status_code == 200
+    result = response.json()
     assert result["run"]["trigger"] == "retry"
     assert result["run"]["status"] == "success"
     assert result["run"]["output"] == "recovered"
@@ -341,11 +355,25 @@ def test_retry_rejects_a_successful_run(monkeypatch):
     automations.finish_run(done, "success", "fine", None)
 
     monkeypatch.setattr(main, "AUTOMATIONS_ENABLED", True)
+    monkeypatch.setattr(main.auth, "ENABLED", False)
 
-    with pytest.raises(main.HTTPException) as error:
-        asyncio.run(main.retry_automation_run(job["id"], done))
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
 
-    assert error.value.status_code == 400
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as client:
+            return await client.post(
+                f"/api/automations/{job['id']}/runs/{done}/retry"
+            )
+
+    response = asyncio.run(scenario())
+
+    assert response.status_code == 400
+    assert (
+        response.json()["detail"]
+        == "Only failed or skipped runs can be retried."
+    )
 
 
 def test_retry_rejects_a_run_from_another_job(monkeypatch):
@@ -355,8 +383,19 @@ def test_retry_rejects_a_run_from_another_job(monkeypatch):
     automations.finish_run(failed, "error", None, "boom")
 
     monkeypatch.setattr(main, "AUTOMATIONS_ENABLED", True)
+    monkeypatch.setattr(main.auth, "ENABLED", False)
 
-    with pytest.raises(main.HTTPException) as error:
-        asyncio.run(main.retry_automation_run(second["id"], failed))
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
 
-    assert error.value.status_code == 404
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as client:
+            return await client.post(
+                f"/api/automations/{second['id']}/runs/{failed}/retry"
+            )
+
+    response = asyncio.run(scenario())
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Run not found."
