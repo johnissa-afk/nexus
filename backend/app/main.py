@@ -37,6 +37,7 @@ from .routers import health as health_routes
 from .routers import jarvis as jarvis_routes
 from .routers import monitor as monitor_routes
 from .routers import notifications as notification_routes
+from .routers import qa as qa_routes
 from .routers import settings as settings_routes
 from .routers import trends as trend_routes
 
@@ -1393,17 +1394,6 @@ class AutoEnableBody(BaseModel):
     confirm: str = Field(default="", max_length=40)
 
 
-class QAScanBody(BaseModel):
-    url: str = Field(min_length=3, max_length=500)
-    authorized: bool = False
-    max_pages: int = Field(default=15, ge=1, le=30)
-    check_external: bool = True
-
-
-class QASummaryBody(BaseModel):
-    provider: Literal["openai", "ollama", "gemini"] = "ollama"
-
-
 class AutomationCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     action: Literal[
@@ -2321,95 +2311,10 @@ async def trading_auto_disable():
 # --------------------------------------------------------------- QA scanner
 
 
-@app.post("/api/qa/scans")
-async def qa_start(request: QAScanBody):
-    try:
-        return await qa.start_scan(request.url, request.authorized, request.max_pages, request.check_external)
-    except qa.ScanError as error:
-        code = 409 if "already running" in str(error) else 422
-        raise HTTPException(status_code=code, detail=str(error))
-
-
-@app.get("/api/qa/scans")
-async def qa_list():
-    return {"scans": await asyncio.to_thread(qa.list_scans)}
-
-
-@app.get("/api/qa/scans/{scan_id}")
-async def qa_get(scan_id: str):
-    scan = await asyncio.to_thread(qa.get_scan, scan_id)
-
-    if scan is None:
-        raise HTTPException(status_code=404, detail="Scan not found.")
-
-    return scan
-
-
-@app.post("/api/qa/scans/{scan_id}/cancel")
-async def qa_cancel(scan_id: str):
-    return {"cancelled": qa.cancel_scan(scan_id)}
-
-
-@app.get("/api/qa/scans/{scan_id}/comparison")
-async def qa_comparison(scan_id: str, previous: str | None = None):
-    try:
-        comparison = await asyncio.to_thread(qa.compare_scans, scan_id, previous)
-    except qa.ScanError as error:
-        raise HTTPException(status_code=422, detail=str(error))
-
-    return {"comparison": comparison}
-
-
-@app.delete("/api/qa/scans/{scan_id}")
-async def qa_delete(scan_id: str):
-    if not await asyncio.to_thread(qa.delete_scan, scan_id):
-        raise HTTPException(status_code=404, detail="Scan not found or still running.")
-
-    return {"deleted": True}
-
-
-@app.post("/api/qa/scans/{scan_id}/ai-summary")
-async def qa_ai_summary(scan_id: str, request: QASummaryBody):
-    scan = await asyncio.to_thread(qa.get_scan, scan_id)
-
-    if scan is None or not scan["report"]:
-        raise HTTPException(status_code=404, detail="Finished scan not found.")
-
-    try:
-        text, model, used, notice = await _reply_with_fallback(
-            request.provider, qa.summary_prompt(scan["report"])
+app.include_router(
+    qa_routes.create_router(
+        reply_with_fallback=lambda provider, messages: _reply_with_fallback(
+            provider, messages
         )
-    except ProviderFailure as failure:
-        info = failure.info
-        logger.warning("QA summary failed: %s", info["detail"])
-        raise HTTPException(status_code=503, detail=info["detail"]) from failure
-
-    text = text.strip()[:6000]
-    await asyncio.to_thread(qa.save_summary, scan_id, text)
-    return {
-        "summary": text,
-        "model": model,
-        "provider": used,
-        "notice": notice,
-    }
-
-
-@app.get("/api/qa/scans/{scan_id}/report.{fmt}")
-async def qa_report(scan_id: str, fmt: Literal["html", "md", "pdf"]):
-    scan = await asyncio.to_thread(qa.get_scan, scan_id)
-
-    if scan is None or not scan["report"]:
-        raise HTTPException(status_code=404, detail="Finished scan not found.")
-
-    if fmt == "pdf":
-        body = await asyncio.to_thread(qa.to_pdf, scan)
-        media = "application/pdf"
-    elif fmt == "html":
-        body = qa.to_html(scan)
-        media = "text/html; charset=utf-8"
-    else:
-        body = qa.to_markdown(scan)
-        media = "text/markdown; charset=utf-8"
-
-    return Response(body, media_type=media,
-                    headers={"Content-Disposition": f'attachment; filename="qa-report-{scan_id}.{fmt}"'})
+    )
+)
