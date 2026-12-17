@@ -521,6 +521,7 @@ NEXUS/
         notifications.py notification history, settings, test, clear routes
         alerts.py        alert rule CRUD and event history routes
         briefing.py      combined daily briefing route
+        monitor.py       system monitor snapshot, history, and thresholds routes
         settings.py      settings export and import routes
         trends.py        trend history, capture, and export routes
       db.py              SQLite helpers and database snapshots

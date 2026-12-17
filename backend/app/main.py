@@ -31,6 +31,7 @@ from .routers import alerts as alert_routes
 from .routers import backup as backup_routes
 from .routers import briefing as briefing_routes
 from .routers import health as health_routes
+from .routers import monitor as monitor_routes
 from .routers import notifications as notification_routes
 from .routers import settings as settings_routes
 from .routers import trends as trend_routes
@@ -1979,45 +1980,7 @@ async def _system_prompt_with_context() -> tuple[str, bool]:
 app.include_router(briefing_routes.create_router(_briefing_data))
 
 
-@app.get("/api/monitor")
-async def monitor_snapshot():
-    snapshot = await asyncio.to_thread(monitor.snapshot)
-    samples = await asyncio.to_thread(monitor.history)
-
-    return {"snapshot": snapshot, "samples": samples}
-
-
-@app.get("/api/monitor/history")
-async def monitor_history():
-    samples = await asyncio.to_thread(monitor.history)
-    return {"samples": samples}
-
-
-class MonitorThresholds(BaseModel):
-    cpu_warn: float = Field(ge=1, le=100)
-    cpu_crit: float = Field(ge=1, le=100)
-    memory_warn: float = Field(ge=1, le=100)
-    memory_crit: float = Field(ge=1, le=100)
-    disk_warn: float = Field(ge=1, le=100)
-    disk_crit: float = Field(ge=1, le=100)
-
-
-@app.get("/api/monitor/thresholds")
-async def monitor_thresholds():
-    values = await asyncio.to_thread(monitor.get_thresholds)
-    return {"thresholds": values}
-
-
-@app.put("/api/monitor/thresholds")
-async def update_monitor_thresholds(request: MonitorThresholds):
-    try:
-        values = await asyncio.to_thread(
-            monitor.set_thresholds, request.model_dump()
-        )
-    except ValueError as error:
-        raise HTTPException(400, str(error)) from error
-
-    return {"thresholds": values}
+app.include_router(monitor_routes.router)
 
 
 @app.get("/api/conversations")
