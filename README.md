@@ -526,6 +526,7 @@ NEXUS/
         jarvis.py        JARVIS action list, preview, and execute routes
         monitor.py       system monitor snapshot, history, and thresholds routes
         qa.py            QA scan, comparison, summary, and report routes
+        security.py      security scan, finding, device, and run history routes
         settings.py      settings export and import routes
         trends.py        trend history, capture, and export routes
       db.py              SQLite helpers and database snapshots
