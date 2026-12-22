@@ -21,6 +21,7 @@ import socket
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import psutil
@@ -527,6 +528,90 @@ $ErrorActionPreference = 'Stop'
 (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0').Updates.Count
 """
 
+_PS_BITLOCKER = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$available = [bool](Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)
+$volumes = @()
+$errorText = $null
+if ($available) {
+    try {
+        $volumes = @(Get-BitLockerVolume -ErrorAction Stop | Select-Object `
+            @{n='MountPoint';e={$_.MountPoint}}, `
+            @{n='VolumeType';e={ if ($_.VolumeType) { $_.VolumeType.ToString() } else { '' } }}, `
+            @{n='ProtectionStatus';e={ if ($_.ProtectionStatus) { $_.ProtectionStatus.ToString() } else { '' } }}, `
+            @{n='EncryptionPercentage';e={$_.EncryptionPercentage}}, `
+            @{n='EncryptionMethod';e={ if ($_.EncryptionMethod) { $_.EncryptionMethod.ToString() } else { '' } }})
+    } catch {
+        $errorText = $_.Exception.Message
+    }
+}
+[pscustomobject]@{ available = $available; volumes = @($volumes); error = $errorText } | ConvertTo-Json -Depth 4 -Compress
+"""
+
+_PS_SHARES = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$shares = @(Get-SmbShare | Where-Object { -not $_.Special } | Select-Object `
+    @{n='Name';e={$_.Name}}, @{n='Path';e={$_.Path}}, @{n='Description';e={$_.Description}})
+[pscustomobject]@{ shares = @($shares) } | ConvertTo-Json -Depth 3 -Compress
+"""
+
+_PS_RDP = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$ts = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+$rdp = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+$deny = $null
+if ($ts -and $null -ne $ts.fDenyTSConnections) { $deny = [int]$ts.fDenyTSConnections }
+$port = $null
+if ($rdp -and $null -ne $rdp.PortNumber) { $port = [int]$rdp.PortNumber }
+$nla = $null
+if ($rdp -and $null -ne $rdp.UserAuthentication) { $nla = [bool]$rdp.UserAuthentication }
+[pscustomobject]@{
+    Deny = $deny
+    Enabled = ($null -ne $deny -and $deny -eq 0)
+    Nla = $nla
+    Port = $port
+} | ConvertTo-Json -Compress
+"""
+
+_PS_ADMINS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$group = Get-LocalGroup -SID 'S-1-5-32-544'
+$members = @($group | Get-LocalGroupMember | Select-Object `
+    @{n='Name';e={$_.Name}}, `
+    @{n='ObjectClass';e={ if ($_.ObjectClass) { $_.ObjectClass.ToString() } else { '' } }}, `
+    @{n='PrincipalSource';e={ if ($_.PrincipalSource) { $_.PrincipalSource.ToString() } else { '' } }})
+$builtin = Get-LocalUser | Where-Object { $_.SID.Value.EndsWith('-500') } | Select-Object -First 1 `
+    @{n='Name';e={$_.Name}}, @{n='Enabled';e={[bool]$_.Enabled}}
+[pscustomobject]@{ members = @($members); builtin_administrator = $builtin } | ConvertTo-Json -Depth 4 -Compress
+"""
+
+_PS_NETWORK = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$gateways = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -ne $null -or $_.IPv6DefaultGateway -ne $null } | ForEach-Object {
+    [pscustomobject]@{
+        Interface = $_.InterfaceAlias
+        IPv4Gateway = $_.IPv4DefaultGateway.NextHop
+        IPv6Gateway = $_.IPv6DefaultGateway.NextHop
+        DNS = @($_.DNSServer | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ })
+    }
+})
+$wifiText = (& netsh wlan show interfaces 2>$null) -join "`n"
+[pscustomobject]@{ gateways = @($gateways); wifi_text = $wifiText } | ConvertTo-Json -Depth 5 -Compress
+"""
+
+_PS_SOFTWARE = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$paths = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+$apps = @(Get-ItemProperty $paths | Where-Object { $_.DisplayName -and -not $_.SystemComponent } | Select-Object `
+    @{n='Name';e={[string]$_.DisplayName}}, `
+    @{n='Version';e={[string]$_.DisplayVersion}})
+[pscustomobject]@{ apps = @($apps) } | ConvertTo-Json -Depth 3 -Compress
+"""
+
 _PS_AUTORUNS = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 Get-CimInstance Win32_StartupCommand |
@@ -627,41 +712,424 @@ def collect_autoruns() -> dict:
     return {"ok": True, "supported": True, "error": None, "items": items}
 
 
+_EOL_SOFTWARE_RULES = (
+    (
+        re.compile(r"^internet explorer\b", re.IGNORECASE),
+        "Internet Explorer is end-of-life and no longer receives security fixes.",
+    ),
+    (
+        re.compile(r"^adobe flash\b", re.IGNORECASE),
+        "Adobe Flash Player is end-of-life and no longer receives security fixes.",
+    ),
+    (
+        re.compile(r"^microsoft silverlight\b", re.IGNORECASE),
+        "Microsoft Silverlight is end-of-life and no longer receives security fixes.",
+    ),
+    (
+        re.compile(r"^python 2(?:\.|$)", re.IGNORECASE),
+        "Python 2 is end-of-life and no longer receives security fixes.",
+    ),
+)
+
+# Conservative minimum versions for common consumer software. These flag
+# clearly old installs without needing an internet connection or an update
+# catalog; current releases should never match.
+_OUTDATED_SOFTWARE_RULES = (
+    (re.compile(r"^google chrome$", re.IGNORECASE), (120,), "medium"),
+    (re.compile(r"^mozilla firefox\b", re.IGNORECASE), (115,), "medium"),
+    (re.compile(r"^microsoft edge$", re.IGNORECASE), (120,), "medium"),
+    (re.compile(r"^brave$", re.IGNORECASE), (1, 60), "low"),
+    (re.compile(r"^7-zip\b", re.IGNORECASE), (23,), "low"),
+    (re.compile(r"^winrar\b", re.IGNORECASE), (6,), "low"),
+    (re.compile(r"^vlc media player\b", re.IGNORECASE), (3,), "low"),
+    (re.compile(r"^adobe acrobat\b", re.IGNORECASE), (23,), "low"),
+    (re.compile(r"^teamviewer\b", re.IGNORECASE), (15,), "low"),
+    (re.compile(r"^anydesk\b", re.IGNORECASE), (7,), "low"),
+    (re.compile(r"^putty\b", re.IGNORECASE), (0, 78), "low"),
+    (re.compile(r"^filezilla\b", re.IGNORECASE), (3, 60), "low"),
+    (re.compile(r"^notepad\+\+", re.IGNORECASE), (8, 5), "low"),
+    (re.compile(r"^zoom$", re.IGNORECASE), (5, 10), "low"),
+)
+_VERSION_RE = re.compile(r"(\d+(?:\.\d+)*)")
+_WIFI_FIELDS = {
+    "name": "Name",
+    "state": "State",
+    "ssid": "SSID",
+    "authentication": "Authentication",
+    "cipher": "Cipher",
+    "signal": "Signal",
+}
+
+
+def _load_json(raw: str | None):
+    if not raw:
+        return None
+
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def _as_list(value) -> list:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _clean_bitlocker(parsed) -> dict:
+    if not isinstance(parsed, dict):
+        return {
+            "ok": False,
+            "available": False,
+            "error": "BitLocker status unavailable.",
+            "volumes": [],
+        }
+
+    volumes = []
+
+    for item in _as_list(parsed.get("volumes")):
+        if not isinstance(item, dict):
+            continue
+
+        mount = str(item.get("MountPoint") or "").strip()
+
+        if not mount:
+            continue
+
+        try:
+            percent = int(item.get("EncryptionPercentage"))
+        except (TypeError, ValueError):
+            percent = None
+
+        volumes.append({
+            "MountPoint": mount,
+            "VolumeType": str(item.get("VolumeType") or ""),
+            "ProtectionStatus": str(item.get("ProtectionStatus") or ""),
+            "EncryptionPercentage": percent,
+            "EncryptionMethod": str(item.get("EncryptionMethod") or ""),
+        })
+
+    available = bool(parsed.get("available"))
+    error = parsed.get("error")
+
+    if not available:
+        error = error or "BitLocker cmdlets are not available on this Windows edition."
+
+    error = str(error).strip() if error else None
+    return {
+        "ok": available and not error,
+        "available": available,
+        "error": error,
+        "volumes": [] if error else volumes,
+    }
+
+
+def _clean_shares(parsed) -> dict:
+    if not isinstance(parsed, dict):
+        return {"ok": False, "items": []}
+
+    items = []
+
+    for item in _as_list(parsed.get("shares")):
+        if not isinstance(item, dict):
+            continue
+
+        name = str(item.get("Name") or "").strip()
+
+        if not name:
+            continue
+
+        items.append({
+            "Name": name,
+            "Path": str(item.get("Path") or "").strip(),
+            "Description": str(item.get("Description") or "").strip(),
+        })
+
+    return {"ok": True, "items": items}
+
+
+def _clean_rdp(parsed) -> dict:
+    if not isinstance(parsed, dict):
+        return {"ok": False, "enabled": None, "nla": None, "port": None}
+
+    deny = parsed.get("Deny")
+    enabled = None if deny is None else bool(deny == 0 or str(deny) == "0")
+
+    try:
+        port = int(parsed.get("Port")) if parsed.get("Port") is not None else None
+    except (TypeError, ValueError):
+        port = None
+
+    nla = parsed.get("Nla")
+    return {
+        "ok": enabled is not None,
+        "enabled": enabled,
+        "nla": bool(nla) if nla is not None else None,
+        "port": port,
+    }
+
+
+def _clean_admins(parsed) -> dict:
+    if not isinstance(parsed, dict):
+        return {"ok": False, "members": [], "builtin_administrator": None}
+
+    members = []
+    seen: set[str] = set()
+
+    for item in _as_list(parsed.get("members")):
+        if not isinstance(item, dict):
+            continue
+
+        name = str(item.get("Name") or "").strip()
+
+        if not name or name.lower() in seen:
+            continue
+
+        seen.add(name.lower())
+        members.append({
+            "Name": name,
+            "ObjectClass": str(item.get("ObjectClass") or ""),
+            "PrincipalSource": str(item.get("PrincipalSource") or ""),
+        })
+
+    builtin = parsed.get("builtin_administrator")
+
+    if isinstance(builtin, dict) and builtin.get("Name"):
+        builtin = {
+            "Name": str(builtin.get("Name")),
+            "Enabled": bool(builtin.get("Enabled")),
+        }
+    else:
+        builtin = None
+
+    return {
+        "ok": True,
+        "members": sorted(members, key=lambda item: item["Name"].lower()),
+        "builtin_administrator": builtin,
+    }
+
+
+def _parse_wifi(text: str | None) -> list[dict]:
+    """Parse `netsh wlan show interfaces` blocks into dictionaries."""
+    items: list[dict] = []
+    current: dict | None = None
+
+    for line in str(text or "").splitlines():
+        key, separator, value = line.partition(":")
+
+        if not separator:
+            continue
+
+        key = key.strip().lower()
+        value = value.strip()
+
+        if key == "name":
+            if current and (current.get("Name") or current.get("State")):
+                items.append(current)
+            current = {}
+
+        if current is None:
+            continue
+
+        field = _WIFI_FIELDS.get(key)
+
+        if field and value and not current.get(field):
+            current[field] = value
+
+    if current and (current.get("Name") or current.get("State")):
+        items.append(current)
+
+    return items
+
+
+def _clean_gateways(value) -> list[dict]:
+    gateways = []
+
+    for item in _as_list(value):
+        if not isinstance(item, dict):
+            continue
+
+        dns = _as_list(item.get("DNS"))
+        gateways.append({
+            "Interface": str(item.get("Interface") or ""),
+            "IPv4Gateway": item.get("IPv4Gateway") or None,
+            "IPv6Gateway": item.get("IPv6Gateway") or None,
+            "DNS": [str(server) for server in dns if server],
+        })
+
+    return gateways
+
+
+def _clean_network(parsed) -> dict:
+    if not isinstance(parsed, dict):
+        return {"ok": False, "interfaces": [], "gateways": []}
+
+    return {
+        "ok": True,
+        "interfaces": _parse_wifi(parsed.get("wifi_text") or ""),
+        "gateways": _clean_gateways(parsed.get("gateways")),
+    }
+
+
+def _version_tuple(value: str | None) -> tuple[int, ...]:
+    match = _VERSION_RE.search(str(value or ""))
+    return tuple(int(part) for part in match.group(1).split(".")) if match else ()
+
+
+def _older_than(version: tuple[int, ...], minimum: tuple[int, ...]) -> bool:
+    if not version:
+        return False
+
+    size = max(len(version), len(minimum))
+    padded_version = version + (0,) * (size - len(version))
+    padded_minimum = minimum + (0,) * (size - len(minimum))
+    return padded_version < padded_minimum
+
+
+def _flag_outdated_software(apps: list[dict]) -> list[dict]:
+    flagged: list[dict] = []
+
+    for app in apps:
+        name = str(app.get("Name") or "").strip()
+        version = str(app.get("Version") or "").strip()
+
+        if not name:
+            continue
+
+        reason = None
+        severity = "low"
+
+        for pattern, message in _EOL_SOFTWARE_RULES:
+            if pattern.search(name):
+                reason, severity = message, "medium"
+                break
+
+        if reason is None:
+            parsed = _version_tuple(version)
+
+            for pattern, minimum, level in _OUTDATED_SOFTWARE_RULES:
+                if pattern.search(name) and _older_than(parsed, minimum):
+                    minimum_text = ".".join(str(part) for part in minimum)
+                    reason = (
+                        f"Installed version {version or 'unknown'} is older than "
+                        f"{minimum_text}."
+                    )
+                    severity = level
+                    break
+
+        if reason:
+            flagged.append({
+                "Name": name,
+                "Version": version or "unknown",
+                "Reason": reason,
+                "Severity": severity,
+            })
+
+    return sorted(flagged, key=lambda item: item["Name"].lower())
+
+
+def _clean_software(parsed) -> dict:
+    if not isinstance(parsed, dict):
+        return {"ok": False, "installed_count": None, "outdated": []}
+
+    unique: dict[str, dict] = {}
+
+    for item in _as_list(parsed.get("apps")):
+        if not isinstance(item, dict):
+            continue
+
+        name = " ".join(str(item.get("Name") or "").split())
+
+        if not name:
+            continue
+
+        unique.setdefault(
+            name.lower(),
+            {"Name": name, "Version": str(item.get("Version") or "").strip()},
+        )
+
+    installed = list(unique.values())
+    return {
+        "ok": True,
+        "installed_count": len(installed),
+        "outdated": _flag_outdated_software(installed),
+    }
+
+
+def _unsupported_posture(error: str) -> dict:
+    return {
+        "ok": False,
+        "supported": False,
+        "error": error,
+        "firewall": [],
+        "defender": None,
+        "antivirus": [],
+        "pending_updates": None,
+        "bitlocker": {"ok": False, "available": False, "error": error, "volumes": []},
+        "shares": {"ok": False, "items": []},
+        "rdp": {"ok": False, "enabled": None, "nla": None, "port": None},
+        "admins": {"ok": False, "members": [], "builtin_administrator": None},
+        "wifi": {"ok": False, "interfaces": [], "gateways": []},
+        "software": {"ok": False, "installed_count": None, "outdated": []},
+    }
+
+
 def collect_posture() -> dict:
     """Windows security posture using fixed, read-only PowerShell queries."""
     if not IS_WINDOWS:
-        return {"ok": False, "supported": False,
-                "error": "Posture checks are available on Windows only.",
-                "firewall": [], "defender": None, "pending_updates": None}
+        return _unsupported_posture("Posture checks are available on Windows only.")
 
-    raw = _run_powershell(_PS_POSTURE, timeout=30)
-    firewall: list[dict] = []
-    defender = None
-    antivirus: list[dict] = []
+    scripts = {
+        "core": (_PS_POSTURE, 30),
+        "updates": (_PS_UPDATES, 60),
+        "bitlocker": (_PS_BITLOCKER, 30),
+        "shares": (_PS_SHARES, 20),
+        "rdp": (_PS_RDP, 15),
+        "admins": (_PS_ADMINS, 25),
+        "network": (_PS_NETWORK, 25),
+        "software": (_PS_SOFTWARE, 40),
+    }
+    raw: dict[str, str | None] = {}
 
-    if raw:
-        try:
-            parsed = json.loads(raw)
-            firewall = parsed.get("firewall") or []
-            defender = parsed.get("defender")
-            antivirus = _clean_antivirus(parsed.get("antivirus") or [])
-        except (ValueError, AttributeError):
-            pass
+    with ThreadPoolExecutor(max_workers=len(scripts)) as pool:
+        futures = {
+            key: pool.submit(_run_powershell, script, timeout)
+            for key, (script, timeout) in scripts.items()
+        }
 
-    pending = None
-    updates_raw = _run_powershell(_PS_UPDATES, timeout=60)
+        for key, future in futures.items():
+            try:
+                raw[key] = future.result()
+            except Exception:
+                raw[key] = None
 
-    if updates_raw and updates_raw.isdigit():
-        pending = int(updates_raw)
+    parsed = _load_json(raw.get("core"))
+    parsed = parsed if isinstance(parsed, dict) else {}
+    firewall = _as_list(parsed.get("firewall"))
+    defender = parsed.get("defender")
+    if isinstance(defender, list):
+        defender = defender[0] if defender else None
+    antivirus = _clean_antivirus(_as_list(parsed.get("antivirus")))
+
+    updates_raw = raw.get("updates")
+    pending = int(updates_raw) if updates_raw and updates_raw.isdigit() else None
+    core_ok = bool(firewall or defender or antivirus)
 
     return {
-        "ok": bool(firewall or defender or antivirus),
+        "ok": core_ok,
         "supported": True,
-        "error": None if (firewall or defender or antivirus) else "Posture data unavailable (try running as administrator).",
+        "error": None if core_ok else "Posture data unavailable (try running as administrator).",
         "firewall": firewall,
         "defender": defender,
         "antivirus": antivirus,
         "pending_updates": pending,
+        "bitlocker": _clean_bitlocker(_load_json(raw.get("bitlocker"))),
+        "shares": _clean_shares(_load_json(raw.get("shares"))),
+        "rdp": _clean_rdp(_load_json(raw.get("rdp"))),
+        "admins": _clean_admins(_load_json(raw.get("admins"))),
+        "wifi": _clean_network(_load_json(raw.get("network"))),
+        "software": _clean_software(_load_json(raw.get("software"))),
     }
 
 
@@ -696,7 +1164,12 @@ def _upsert_finding(conn, category, severity, title, detail, fingerprint, now) -
     )
 
 
-def _resolve_missing(conn, category: str, active: set[str]) -> None:
+def _resolve_missing(
+    conn,
+    category: str,
+    active: set[str],
+    prefixes: tuple[str, ...] | list[str] | None = None,
+) -> None:
     rows = conn.execute(
         """
         SELECT id, fingerprint FROM security_findings
@@ -704,8 +1177,12 @@ def _resolve_missing(conn, category: str, active: set[str]) -> None:
         """,
         (category,),
     ).fetchall()
+    allowed = tuple(prefixes) if prefixes else None
 
     for row in rows:
+        if allowed is not None and not row["fingerprint"].startswith(allowed):
+            continue
+
         if row["fingerprint"] not in active:
             conn.execute(
                 "UPDATE security_findings SET status = 'resolved' WHERE id = ?",
@@ -765,7 +1242,163 @@ def _posture_findings(posture: dict) -> list[tuple]:
             "Install pending updates to receive security fixes.", "posture:updates",
         ))
 
+    bitlocker = posture.get("bitlocker") or {}
+
+    if bitlocker.get("ok"):
+        for volume in bitlocker.get("volumes") or []:
+            mount = str(volume.get("MountPoint") or "").strip()
+            status = str(volume.get("ProtectionStatus") or "").strip()
+
+            if not mount or status.lower() == "on":
+                continue
+
+            kind = volume.get("VolumeType") or "volume"
+            findings.append((
+                "medium",
+                f"BitLocker is not protecting {mount}",
+                f"Drive {mount} ({kind}) has BitLocker status "
+                f"'{status or 'unknown'}'. Turn on device encryption or "
+                "BitLocker in Windows Settings.",
+                f"posture:bitlocker:{mount.lower()}",
+            ))
+
+    rdp = posture.get("rdp") or {}
+
+    if rdp.get("ok") and rdp.get("enabled"):
+        port = rdp.get("port") or 3389
+        findings.append((
+            "medium", "Remote Desktop is enabled",
+            f"Remote Desktop (RDP) accepts connections on port {port}. "
+            "Disable it in Windows Settings if you do not use it.",
+            "posture:rdp",
+        ))
+
+    shares = posture.get("shares") or {}
+
+    if shares.get("ok"):
+        for share in shares.get("items") or []:
+            name = str(share.get("Name") or "").strip()
+
+            if not name:
+                continue
+
+            path = share.get("Path") or "unknown path"
+            detail = (
+                f"Shared folder '{name}' ({path}) is reachable over SMB "
+                "from the network."
+            )
+            description = share.get("Description") or ""
+
+            if description:
+                detail += f" {description}"
+
+            findings.append((
+                "low", f"Network share open: {name}", detail,
+                f"posture:share:{name.lower()}",
+            ))
+
+    admins = posture.get("admins") or {}
+    builtin = admins.get("builtin_administrator")
+
+    if admins.get("ok") and builtin and builtin.get("Enabled"):
+        findings.append((
+            "medium", "Built-in Administrator account is enabled",
+            "The built-in Administrator account is active. Disable it unless "
+            "you need it for recovery.",
+            "posture:admin:builtin",
+        ))
+
+    wifi = posture.get("wifi") or {}
+
+    if wifi.get("ok"):
+        for interface in wifi.get("interfaces") or []:
+            if str(interface.get("State") or "").lower() != "connected":
+                continue
+
+            ssid = interface.get("SSID") or interface.get("Name") or "Wi-Fi"
+            authentication = str(interface.get("Authentication") or "")
+            cipher = str(interface.get("Cipher") or "")
+            auth_lower = authentication.lower()
+            cipher_lower = cipher.lower()
+            severity = None
+
+            if auth_lower in ("open", "wep") or "open" in auth_lower or "wep" in auth_lower:
+                severity = "high"
+            elif auth_lower == "wpa-personal" or "tkip" in cipher_lower:
+                severity = "medium"
+
+            if severity:
+                description = authentication or "unknown authentication"
+
+                if cipher:
+                    description += f" with {cipher}"
+
+                findings.append((
+                    severity, f"Weak Wi-Fi security on '{ssid}'",
+                    f"Connection uses {description}. Use WPA2 or WPA3.",
+                    f"posture:wifi:{str(interface.get('Name') or ssid).lower()}",
+                ))
+
+    software = posture.get("software") or {}
+
+    if software.get("ok"):
+        for item in software.get("outdated") or []:
+            name = str(item.get("Name") or "").strip()
+
+            if not name:
+                continue
+
+            version = str(item.get("Version") or "unknown")
+            reason = str(item.get("Reason") or "This version is old.")
+            severity = item.get("Severity")
+            severity = severity if severity in SEVERITIES else "low"
+            slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "app"
+            findings.append((
+                severity, f"Outdated software: {name} {version}",
+                f"{reason} Update it from the vendor's website or Microsoft Store.",
+                f"posture:outdated:{slug}",
+            ))
+
     return findings
+
+
+def _posture_resolvable(posture: dict) -> list[str]:
+    """Fingerprint prefixes whose check actually ran in this scan.
+
+    A check that was unavailable (for example BitLocker without elevation) must
+    not resolve earlier findings just because its data is missing.
+    """
+    prefixes = ["posture:firewall"]
+    defender = posture.get("defender")
+    products = posture.get("antivirus") or []
+
+    if defender or products:
+        prefixes += ["posture:antivirus", "posture:signatures"]
+
+    if isinstance(posture.get("pending_updates"), int):
+        prefixes.append("posture:updates")
+
+    if (posture.get("bitlocker") or {}).get("ok"):
+        prefixes.append("posture:bitlocker")
+
+    rdp = posture.get("rdp") or {}
+
+    if rdp.get("ok") and rdp.get("enabled") is not None:
+        prefixes.append("posture:rdp")
+
+    if (posture.get("shares") or {}).get("ok"):
+        prefixes.append("posture:share")
+
+    if (posture.get("admins") or {}).get("ok"):
+        prefixes.append("posture:admin")
+
+    if (posture.get("wifi") or {}).get("ok"):
+        prefixes.append("posture:wifi")
+
+    if (posture.get("software") or {}).get("ok"):
+        prefixes.append("posture:outdated")
+
+    return prefixes
 
 
 def _device_text(device: dict) -> tuple[str, str]:
@@ -1032,7 +1665,9 @@ def _apply_scan(ports: dict, devices: dict, posture: dict, autoruns: dict) -> di
                 active.add(fingerprint)
                 _upsert_finding(conn, "posture", severity, title, detail, fingerprint, now)
 
-            _resolve_missing(conn, "posture", active)
+            _resolve_missing(
+                conn, "posture", active, prefixes=_posture_resolvable(posture)
+            )
 
     return {
         "new_ports": new_ports,

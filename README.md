@@ -63,8 +63,11 @@ NEXUS is a local-first dashboard with six active modules:
   prevents the same job from running twice, even across worker processes.
 - Cybersecurity Center: read-only checks of this machine and your own network.
   Listening ports with owning process, LAN device inventory (new devices flagged until
-  trusted), Windows posture (firewall, Defender, definitions age, pending updates via
-  fixed PowerShell queries), and an authorized port scan limited to private ranges
+  trusted), Windows posture (firewall, Defender, definitions age, pending updates,
+  BitLocker volume protection, RDP state, non-default SMB shares, local administrator
+  accounts, current Wi-Fi security plus router gateway/DNS, and outdated or
+  end-of-life software versions via fixed PowerShell queries; BitLocker reads need an
+  elevated backend), and an authorized port scan limited to private ranges
   (max /24, fixed port list, hostnames rejected). Devices show reverse-DNS/NetBIOS
   names and the vendor behind their MAC, using a local copy of the public IEEE OUI
   registry (`backend/data/oui.csv`, refreshed monthly). Each device can carry a
@@ -183,7 +186,7 @@ Backend: http://127.0.0.1:8000
 API docs: http://127.0.0.1:8000/docs (after signing in)  
 Health check: http://127.0.0.1:8000/api/health (after signing in)
 
-Run the backend as administrator for complete process names in security scans.
+Run the backend as administrator for complete process names and BitLocker status in security scans.
 
 ### First run
 

@@ -15,6 +15,12 @@ function formatWhen(value) {
   return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString()
 }
 
+function weakWifi(iface) {
+  const auth = (iface.Authentication || '').toLowerCase()
+  const cipher = (iface.Cipher || '').toLowerCase()
+  return auth === 'open' || auth === 'wep' || auth === 'wpa-personal' || cipher.includes('tkip')
+}
+
 async function api(path, options) {
   const response = await apiFetch(path, options)
   const payload = await response.json().catch(() => ({}))
@@ -181,6 +187,12 @@ export default function Security() {
   const posture = latest?.posture
   const exposedCount = ports.filter(item => item.exposed).length
   const diff = overview?.last_scan?.diff
+  const bitlocker = posture?.bitlocker
+  const rdp = posture?.rdp
+  const shares = posture?.shares
+  const admins = posture?.admins
+  const wifi = posture?.wifi
+  const software = posture?.software
 
   return (
     <section className="monitor">
@@ -362,6 +374,141 @@ export default function Security() {
                   {posture.pending_updates ?? 'UNKNOWN'}
                 </b>
               </div>
+
+              {bitlocker && (
+                bitlocker.error || !bitlocker.ok ? (
+                  <div className="sec-row" title={bitlocker.error || ''}>
+                    <span>BitLocker</span>
+                    <b className="muted">
+                      {bitlocker.error && bitlocker.available ? 'NEEDS ADMIN' : 'UNAVAILABLE'}
+                    </b>
+                  </div>
+                ) : bitlocker.volumes?.length > 0 ? (
+                  bitlocker.volumes.map(volume => (
+                    <div className="sec-row" key={volume.MountPoint}>
+                      <span>BitLocker · {volume.MountPoint}</span>
+                      <b className={volume.ProtectionStatus === 'On' ? 'green' : 'red'}>
+                        {volume.ProtectionStatus === 'On'
+                          ? `ON${volume.EncryptionPercentage === 100
+                            ? ''
+                            : ` ${volume.EncryptionPercentage ?? 0}%`}`
+                          : (volume.ProtectionStatus || 'OFF').toUpperCase()}
+                      </b>
+                    </div>
+                  ))
+                ) : (
+                  <div className="sec-row">
+                    <span>BitLocker</span>
+                    <b className="muted">NO VOLUMES</b>
+                  </div>
+                )
+              )}
+
+              {rdp && (
+                <div className="sec-row">
+                  <span>Remote Desktop (RDP)</span>
+                  <b className={rdp.enabled == null ? 'muted' : rdp.enabled ? 'red' : 'green'}>
+                    {rdp.enabled == null
+                      ? 'UNKNOWN'
+                      : rdp.enabled
+                        ? `ON${rdp.port ? ` :${rdp.port}` : ''}`
+                        : 'OFF'}
+                  </b>
+                </div>
+              )}
+
+              {shares?.ok && (
+                shares.items?.length > 0 ? shares.items.map(share => (
+                  <div className="sec-row" key={share.Name} title={share.Path || ''}>
+                    <span>Network share · {share.Name}</span>
+                    <b className="amber">OPEN</b>
+                  </div>
+                )) : (
+                  <div className="sec-row">
+                    <span>Network shares</span>
+                    <b className="green">NONE</b>
+                  </div>
+                )
+              )}
+
+              {admins?.ok && (
+                <>
+                  <div className="sec-row">
+                    <span>Built-in Administrator</span>
+                    <b className={admins.builtin_administrator?.Enabled ? 'amber' : 'green'}>
+                      {admins.builtin_administrator
+                        ? (admins.builtin_administrator.Enabled ? 'ENABLED' : 'DISABLED')
+                        : 'UNKNOWN'}
+                    </b>
+                  </div>
+                  {admins.members?.map(member => (
+                    <div className="sec-row" key={member.Name}>
+                      <span>Admin · {member.Name}</span>
+                      <b className="muted">{member.PrincipalSource || member.ObjectClass || 'ACCOUNT'}</b>
+                    </div>
+                  ))}
+                </>
+              )}
+
+              {wifi?.ok && (
+                <>
+                  {wifi.interfaces?.length > 0 ? wifi.interfaces.map(iface => {
+                    const connected = (iface.State || '').toLowerCase() === 'connected'
+
+                    return (
+                      <div className="sec-row" key={iface.Name || iface.SSID || 'wifi'}>
+                        <span>
+                          Wi-Fi · {iface.Name || 'adapter'}
+                          {connected && iface.SSID ? ` (${iface.SSID})` : ''}
+                        </span>
+                        <b className={!connected ? 'muted' : weakWifi(iface) ? 'red' : 'green'}>
+                          {!connected
+                            ? (iface.State || 'DISCONNECTED').toUpperCase()
+                            : `${iface.Authentication || 'UNKNOWN'}${iface.Cipher ? ` · ${iface.Cipher}` : ''}`}
+                        </b>
+                      </div>
+                    )
+                  }) : (
+                    <div className="sec-row">
+                      <span>Wi-Fi</span>
+                      <b className="muted">NO ADAPTER</b>
+                    </div>
+                  )}
+                  {wifi.gateways?.map(gateway => (
+                    <div className="sec-row" key={gateway.Interface || gateway.IPv4Gateway}>
+                      <span>Router gateway · {gateway.Interface || 'network'}</span>
+                      <b className="muted">
+                        {gateway.IPv4Gateway || gateway.IPv6Gateway || 'UNKNOWN'}
+                        {gateway.DNS?.length > 0 ? ` · DNS ${gateway.DNS.join(', ')}` : ''}
+                      </b>
+                    </div>
+                  ))}
+                </>
+              )}
+
+              {software?.ok && (
+                <>
+                  <div className="sec-row">
+                    <span>Outdated software ({software.installed_count ?? 0} installed)</span>
+                    <b className={software.outdated?.length > 0 ? 'amber' : 'green'}>
+                      {software.outdated?.length > 0
+                        ? `${software.outdated.length} FLAGGED`
+                        : 'NONE'}
+                    </b>
+                  </div>
+                  {(software.outdated || []).map(item => (
+                    <div className="sec-row" key={`${item.Name}-${item.Version}`}>
+                      <span>
+                        {item.Name} <small className="muted">· {item.Version}</small>
+                        <small className="muted"> · {item.Reason}</small>
+                      </span>
+                      <b className={item.Severity === 'medium' ? 'amber' : 'cyan'}>
+                        {String(item.Severity || 'low').toUpperCase()}
+                      </b>
+                    </div>
+                  ))}
+                </>
+              )}
             </div>
           )}
         </article>
