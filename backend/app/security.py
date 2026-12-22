@@ -8,6 +8,9 @@ Safety model:
 - The network port scan accepts IP/CIDR literals in private ranges only
   (max /24), a fixed port list, and an explicit authorization flag.
   Public addresses and hostnames are rejected.
+- The router check only opens a TCP connection to this PC's default gateway
+  on ports 23, 80, and 443. It sends no data, does not log in, and ignores
+  non-private addresses.
 - Every scan is logged, including failures and rejected requests.
 """
 
@@ -76,6 +79,13 @@ MAX_SCAN_HOSTS = 256
 SCAN_TIMEOUT = 0.6
 SCAN_CONCURRENCY = 200
 SIGNATURE_MAX_AGE_DAYS = 7
+ROUTER_PROBE_PORTS = (23, 80, 443)
+ROUTER_PORT_SERVICES = {23: "Telnet", 80: "HTTP admin", 443: "HTTPS admin"}
+ROUTER_PROBE_TIMEOUT = 0.5
+ROUTER_PRIVATE_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS security_findings (
@@ -549,10 +559,15 @@ if ($available) {
 """
 
 _PS_SHARES = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-$shares = @(Get-SmbShare | Where-Object { -not $_.Special } | Select-Object `
-    @{n='Name';e={$_.Name}}, @{n='Path';e={$_.Path}}, @{n='Description';e={$_.Description}})
-[pscustomobject]@{ shares = @($shares) } | ConvertTo-Json -Depth 3 -Compress
+$ErrorActionPreference = 'Stop'
+try {
+    $null = Get-Command Get-SmbShare -ErrorAction Stop
+    $shares = @(Get-SmbShare -ErrorAction Stop | Where-Object { -not $_.Special } | Select-Object `
+        @{n='Name';e={$_.Name}}, @{n='Path';e={$_.Path}}, @{n='Description';e={$_.Description}})
+    [pscustomobject]@{ ok = $true; shares = @($shares); error = $null } | ConvertTo-Json -Depth 3 -Compress
+} catch {
+    [pscustomobject]@{ ok = $false; shares = @(); error = $_.Exception.Message } | ConvertTo-Json -Depth 3 -Compress
+}
 """
 
 _PS_RDP = r"""
@@ -574,15 +589,19 @@ if ($rdp -and $null -ne $rdp.UserAuthentication) { $nla = [bool]$rdp.UserAuthent
 """
 
 _PS_ADMINS = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-$group = Get-LocalGroup -SID 'S-1-5-32-544'
-$members = @($group | Get-LocalGroupMember | Select-Object `
-    @{n='Name';e={$_.Name}}, `
-    @{n='ObjectClass';e={ if ($_.ObjectClass) { $_.ObjectClass.ToString() } else { '' } }}, `
-    @{n='PrincipalSource';e={ if ($_.PrincipalSource) { $_.PrincipalSource.ToString() } else { '' } }})
-$builtin = Get-LocalUser | Where-Object { $_.SID.Value.EndsWith('-500') } | Select-Object -First 1 `
-    @{n='Name';e={$_.Name}}, @{n='Enabled';e={[bool]$_.Enabled}}
-[pscustomobject]@{ members = @($members); builtin_administrator = $builtin } | ConvertTo-Json -Depth 4 -Compress
+$ErrorActionPreference = 'Stop'
+try {
+    $group = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction Stop
+    $members = @($group | Get-LocalGroupMember -ErrorAction Stop | Select-Object `
+        @{n='Name';e={$_.Name}}, `
+        @{n='ObjectClass';e={ if ($_.ObjectClass) { $_.ObjectClass.ToString() } else { '' } }}, `
+        @{n='PrincipalSource';e={ if ($_.PrincipalSource) { $_.PrincipalSource.ToString() } else { '' } }})
+    $builtin = Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value.EndsWith('-500') } | Select-Object -First 1 `
+        @{n='Name';e={$_.Name}}, @{n='Enabled';e={[bool]$_.Enabled}}
+    [pscustomobject]@{ ok = $true; members = @($members); builtin_administrator = $builtin; error = $null } | ConvertTo-Json -Depth 4 -Compress
+} catch {
+    [pscustomobject]@{ ok = $false; members = @(); builtin_administrator = $null; error = $_.Exception.Message } | ConvertTo-Json -Depth 3 -Compress
+}
 """
 
 _PS_NETWORK = r"""
@@ -827,7 +846,16 @@ def _clean_bitlocker(parsed) -> dict:
 
 def _clean_shares(parsed) -> dict:
     if not isinstance(parsed, dict):
-        return {"ok": False, "items": []}
+        return {"ok": False, "items": [], "error": "Share list unavailable."}
+
+    error = str(parsed.get("error") or "").strip() or None
+
+    if parsed.get("ok") is False or error:
+        return {
+            "ok": False,
+            "items": [],
+            "error": error or "Share list unavailable.",
+        }
 
     items = []
 
@@ -846,7 +874,7 @@ def _clean_shares(parsed) -> dict:
             "Description": str(item.get("Description") or "").strip(),
         })
 
-    return {"ok": True, "items": items}
+    return {"ok": True, "items": items, "error": None}
 
 
 def _clean_rdp(parsed) -> dict:
@@ -872,7 +900,22 @@ def _clean_rdp(parsed) -> dict:
 
 def _clean_admins(parsed) -> dict:
     if not isinstance(parsed, dict):
-        return {"ok": False, "members": [], "builtin_administrator": None}
+        return {
+            "ok": False,
+            "members": [],
+            "builtin_administrator": None,
+            "error": "Administrator list unavailable.",
+        }
+
+    error = str(parsed.get("error") or "").strip() or None
+
+    if parsed.get("ok") is False or error:
+        return {
+            "ok": False,
+            "members": [],
+            "builtin_administrator": None,
+            "error": error or "Administrator list unavailable.",
+        }
 
     members = []
     seen: set[str] = set()
@@ -907,6 +950,7 @@ def _clean_admins(parsed) -> dict:
         "ok": True,
         "members": sorted(members, key=lambda item: item["Name"].lower()),
         "builtin_administrator": builtin,
+        "error": None,
     }
 
 
@@ -963,12 +1007,99 @@ def _clean_gateways(value) -> list[dict]:
 
 def _clean_network(parsed) -> dict:
     if not isinstance(parsed, dict):
-        return {"ok": False, "interfaces": [], "gateways": []}
+        return {
+            "ok": False,
+            "interfaces": [],
+            "gateways": [],
+            "error": "Network information unavailable.",
+        }
 
     return {
         "ok": True,
         "interfaces": _parse_wifi(parsed.get("wifi_text") or ""),
         "gateways": _clean_gateways(parsed.get("gateways")),
+        "error": None,
+    }
+
+
+def _tcp_open(host: str, port: int, timeout: float = ROUTER_PROBE_TIMEOUT) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _probe_router(gateways, probe=None) -> dict:
+    """Check a few admin ports on this PC's default gateway.
+
+    Only private IPv4 default gateways are considered, the fixed port list is
+    tiny, and only a TCP connection is opened: no bytes are sent and no login
+    is attempted.
+    """
+    probe = probe or _tcp_open
+    targets: list[str] = []
+
+    for gateway in gateways or []:
+        if not isinstance(gateway, dict):
+            continue
+
+        address = str(gateway.get("IPv4Gateway") or "").strip()
+
+        if not address or address in targets:
+            continue
+
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+
+        if ip.version != 4 or not any(
+            ip in network for network in ROUTER_PRIVATE_NETWORKS
+        ):
+            continue
+
+        targets.append(address)
+
+    if not targets:
+        return {"ok": True, "error": None, "gateways": []}
+
+    jobs = [(target, port) for target in targets for port in ROUTER_PROBE_PORTS]
+    open_by_target = {target: set() for target in targets}
+
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futures = [
+            (target, port, pool.submit(probe, target, port))
+            for target, port in jobs
+        ]
+
+        for target, port, future in futures:
+            try:
+                is_open = bool(future.result())
+            except Exception:
+                is_open = False
+
+            if is_open:
+                open_by_target[target].add(port)
+
+    return {
+        "ok": True,
+        "error": None,
+        "gateways": [
+            {
+                "Address": target,
+                "OpenPorts": sorted(open_by_target[target]),
+                "Ports": [
+                    {
+                        "Port": port,
+                        "Service": ROUTER_PORT_SERVICES[port],
+                        "Open": port in open_by_target[target],
+                    }
+                    for port in ROUTER_PROBE_PORTS
+                ],
+            }
+            for target in targets
+        ],
     }
 
 
@@ -1067,10 +1198,16 @@ def _unsupported_posture(error: str) -> dict:
         "antivirus": [],
         "pending_updates": None,
         "bitlocker": {"ok": False, "available": False, "error": error, "volumes": []},
-        "shares": {"ok": False, "items": []},
+        "shares": {"ok": False, "items": [], "error": error},
         "rdp": {"ok": False, "enabled": None, "nla": None, "port": None},
-        "admins": {"ok": False, "members": [], "builtin_administrator": None},
-        "wifi": {"ok": False, "interfaces": [], "gateways": []},
+        "admins": {
+            "ok": False,
+            "members": [],
+            "builtin_administrator": None,
+            "error": error,
+        },
+        "wifi": {"ok": False, "interfaces": [], "gateways": [], "error": error},
+        "router": {"ok": False, "error": error, "gateways": []},
         "software": {"ok": False, "installed_count": None, "outdated": []},
     }
 
@@ -1115,6 +1252,12 @@ def collect_posture() -> dict:
     updates_raw = raw.get("updates")
     pending = int(updates_raw) if updates_raw and updates_raw.isdigit() else None
     core_ok = bool(firewall or defender or antivirus)
+    wifi = _clean_network(_load_json(raw.get("network")))
+
+    if wifi["ok"]:
+        router = _probe_router(wifi["gateways"])
+    else:
+        router = {"ok": False, "error": wifi["error"], "gateways": []}
 
     return {
         "ok": core_ok,
@@ -1128,7 +1271,8 @@ def collect_posture() -> dict:
         "shares": _clean_shares(_load_json(raw.get("shares"))),
         "rdp": _clean_rdp(_load_json(raw.get("rdp"))),
         "admins": _clean_admins(_load_json(raw.get("admins"))),
-        "wifi": _clean_network(_load_json(raw.get("network"))),
+        "wifi": wifi,
+        "router": router,
         "software": _clean_software(_load_json(raw.get("software"))),
     }
 
@@ -1339,6 +1483,33 @@ def _posture_findings(posture: dict) -> list[tuple]:
                     f"posture:wifi:{str(interface.get('Name') or ssid).lower()}",
                 ))
 
+    router = posture.get("router") or {}
+
+    if router.get("ok"):
+        for gateway in router.get("gateways") or []:
+            address = str(gateway.get("Address") or "").strip()
+
+            if not address:
+                continue
+
+            for port in gateway.get("OpenPorts") or []:
+                if port == 23:
+                    findings.append((
+                        "high", f"Router Telnet admin port is open on {address}",
+                        "The router on your default gateway accepts Telnet (port 23) "
+                        "connections, which send credentials unencrypted. Disable "
+                        "remote/Telnet administration on the router.",
+                        f"posture:router:{address}:23",
+                    ))
+                elif port == 80:
+                    findings.append((
+                        "low", f"Router HTTP admin page is open on {address}",
+                        "The router on your default gateway serves its admin page "
+                        "over unencrypted HTTP (port 80). Prefer HTTPS and change "
+                        "the default admin password.",
+                        f"posture:router:{address}:80",
+                    ))
+
     software = posture.get("software") or {}
 
     if software.get("ok"):
@@ -1394,6 +1565,9 @@ def _posture_resolvable(posture: dict) -> list[str]:
 
     if (posture.get("wifi") or {}).get("ok"):
         prefixes.append("posture:wifi")
+
+    if (posture.get("router") or {}).get("ok"):
+        prefixes.append("posture:router")
 
     if (posture.get("software") or {}).get("ok"):
         prefixes.append("posture:outdated")

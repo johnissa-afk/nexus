@@ -192,6 +192,7 @@ export default function Security() {
   const shares = posture?.shares
   const admins = posture?.admins
   const wifi = posture?.wifi
+  const router = posture?.router
   const software = posture?.software
 
   return (
@@ -417,8 +418,13 @@ export default function Security() {
                 </div>
               )}
 
-              {shares?.ok && (
-                shares.items?.length > 0 ? shares.items.map(share => (
+              {shares && (
+                !shares.ok ? (
+                  <div className="sec-row" title={shares.error || ''}>
+                    <span>Network shares</span>
+                    <b className="muted">UNAVAILABLE</b>
+                  </div>
+                ) : shares.items?.length > 0 ? shares.items.map(share => (
                   <div className="sec-row" key={share.Name} title={share.Path || ''}>
                     <span>Network share · {share.Name}</span>
                     <b className="amber">OPEN</b>
@@ -431,23 +437,37 @@ export default function Security() {
                 )
               )}
 
-              {admins?.ok && (
-                <>
-                  <div className="sec-row">
-                    <span>Built-in Administrator</span>
-                    <b className={admins.builtin_administrator?.Enabled ? 'amber' : 'green'}>
-                      {admins.builtin_administrator
-                        ? (admins.builtin_administrator.Enabled ? 'ENABLED' : 'DISABLED')
-                        : 'UNKNOWN'}
-                    </b>
+              {admins && (
+                !admins.ok ? (
+                  <div className="sec-row" title={admins.error || ''}>
+                    <span>Local administrators</span>
+                    <b className="muted">UNAVAILABLE</b>
                   </div>
-                  {admins.members?.map(member => (
-                    <div className="sec-row" key={member.Name}>
-                      <span>Admin · {member.Name}</span>
-                      <b className="muted">{member.PrincipalSource || member.ObjectClass || 'ACCOUNT'}</b>
+                ) : (
+                  <>
+                    <div className="sec-row">
+                      <span>Built-in Administrator</span>
+                      <b className={admins.builtin_administrator?.Enabled ? 'amber' : 'green'}>
+                        {admins.builtin_administrator
+                          ? (admins.builtin_administrator.Enabled ? 'ENABLED' : 'DISABLED')
+                          : 'UNKNOWN'}
+                      </b>
                     </div>
-                  ))}
-                </>
+                    {admins.members?.map(member => (
+                      <div className="sec-row" key={member.Name}>
+                        <span>Admin · {member.Name}</span>
+                        <b className="muted">{member.PrincipalSource || member.ObjectClass || 'ACCOUNT'}</b>
+                      </div>
+                    ))}
+                  </>
+                )
+              )}
+
+              {wifi && !wifi.ok && (
+                <div className="sec-row" title={wifi.error || ''}>
+                  <span>Wi-Fi</span>
+                  <b className="muted">UNAVAILABLE</b>
+                </div>
               )}
 
               {wifi?.ok && (
@@ -485,6 +505,33 @@ export default function Security() {
                   ))}
                 </>
               )}
+
+              {router?.ok && router.gateways?.map(gateway => (
+                <div className="sec-row" key={`router-${gateway.Address}`}>
+                  <span>
+                    Router admin · {gateway.Address}
+                    {gateway.OpenPorts?.length > 0
+                      ? ` (${gateway.Ports
+                        .filter(port => port.Open)
+                        .map(port => `${port.Port} ${port.Service}`)
+                        .join(', ')})`
+                      : ''}
+                  </span>
+                  <b className={gateway.OpenPorts?.includes(23)
+                    ? 'red'
+                    : gateway.OpenPorts?.includes(80)
+                      ? 'amber'
+                      : gateway.OpenPorts?.length > 0
+                        ? 'green'
+                        : 'muted'}>
+                    {gateway.OpenPorts?.includes(23)
+                      ? 'TELNET OPEN'
+                      : gateway.OpenPorts?.length > 0
+                        ? gateway.OpenPorts.join(', ')
+                        : 'NONE OPEN'}
+                  </b>
+                </div>
+              ))}
 
               {software?.ok && (
                 <>

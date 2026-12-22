@@ -147,6 +147,21 @@ describe('Security posture hardening details', () => {
             }
           ]
         },
+        router: {
+          ok: true,
+          error: null,
+          gateways: [
+            {
+              Address: '192.168.1.1',
+              OpenPorts: [23, 80, 443],
+              Ports: [
+                { Port: 23, Service: 'Telnet', Open: true },
+                { Port: 80, Service: 'HTTP admin', Open: true },
+                { Port: 443, Service: 'HTTPS admin', Open: true }
+              ]
+            }
+          ]
+        },
         software: {
           ok: true,
           installed_count: 5,
@@ -212,6 +227,10 @@ describe('Security posture hardening details', () => {
     expect(screen.getByText('Wi-Fi · Wi-Fi (HomeNet)')).toBeInTheDocument()
     expect(screen.getByText('WPA2-Personal · CCMP')).toBeInTheDocument()
     expect(screen.getByText('Router gateway · Wi-Fi')).toBeInTheDocument()
+    expect(
+      screen.getByText('Router admin · 192.168.1.1 (23 Telnet, 80 HTTP admin, 443 HTTPS admin)')
+    ).toBeInTheDocument()
+    expect(screen.getByText('TELNET OPEN')).toBeInTheDocument()
     expect(screen.getByText('Outdated software (5 installed)')).toBeInTheDocument()
     expect(screen.getByText('1 FLAGGED')).toBeInTheDocument()
     expect(screen.getByText(/older than 120/)).toBeInTheDocument()
@@ -242,7 +261,15 @@ describe('Security posture hardening details', () => {
                 available: true,
                 error: 'Access denied',
                 volumes: []
-              }
+              },
+              shares: { ok: false, items: [], error: 'Access denied' },
+              admins: {
+                ok: false,
+                members: [],
+                builtin_administrator: null,
+                error: 'Access denied'
+              },
+              wifi: { ok: false, interfaces: [], gateways: [], error: 'Unavailable' }
             },
             scanned_at: '2026-12-22T10:00:00+00:00'
           },
@@ -259,5 +286,8 @@ describe('Security posture hardening details', () => {
 
     expect(await screen.findByText('BitLocker')).toBeInTheDocument()
     expect(screen.getByText('NEEDS ADMIN')).toBeInTheDocument()
+    expect(screen.getByText('Network shares')).toBeInTheDocument()
+    expect(screen.getByText('Local administrators')).toBeInTheDocument()
+    expect(screen.getAllByText('UNAVAILABLE')).toHaveLength(4)
   })
 })

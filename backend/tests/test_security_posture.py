@@ -356,6 +356,13 @@ def test_collect_posture_parses_all_scripts(monkeypatch):
         return responses.get(script)
 
     monkeypatch.setattr(security, "_run_powershell", fake_powershell)
+    probed = []
+
+    def fake_tcp(host, port, timeout=0.5):
+        probed.append((host, port))
+        return port == 80
+
+    monkeypatch.setattr(security, "_tcp_open", fake_tcp)
 
     posture = security.collect_posture()
 
@@ -375,6 +382,23 @@ def test_collect_posture_parses_all_scripts(monkeypatch):
     assert posture["wifi"]["interfaces"][0]["SSID"] == "HomeNet"
     assert posture["wifi"]["interfaces"][0]["Signal"] == "82%"
     assert posture["wifi"]["gateways"][0]["DNS"] == ["1.1.1.1", "8.8.8.8"]
+    assert set(probed) == {
+        ("192.168.1.1", 23),
+        ("192.168.1.1", 80),
+        ("192.168.1.1", 443),
+    }
+    assert posture["router"]["ok"] is True
+    assert posture["router"]["gateways"] == [
+        {
+            "Address": "192.168.1.1",
+            "OpenPorts": [80],
+            "Ports": [
+                {"Port": 23, "Service": "Telnet", "Open": False},
+                {"Port": 80, "Service": "HTTP admin", "Open": True},
+                {"Port": 443, "Service": "HTTPS admin", "Open": False},
+            ],
+        }
+    ]
     assert posture["software"]["installed_count"] == 2
     assert [item["Name"] for item in posture["software"]["outdated"]] == [
         "Google Chrome"
@@ -426,6 +450,104 @@ def test_parse_wifi_multiple_interfaces():
     assert [item["Name"] for item in interfaces] == ["Wi-Fi 1", "Wi-Fi 2"]
     assert interfaces[0]["Authentication"] == "WPA3-Personal"
     assert "SSID" not in interfaces[1]
+
+
+def test_probe_router_only_checks_private_gateway_ports():
+    probed = []
+
+    def fake_probe(host, port):
+        probed.append((host, port))
+        return port == 23
+
+    result = security._probe_router(
+        [
+            {"IPv4Gateway": "192.168.4.1"},
+            {"IPv4Gateway": "192.168.4.1"},
+            {"IPv4Gateway": "8.8.8.8"},
+            {"IPv4Gateway": "127.0.0.1"},
+            {"IPv4Gateway": "not-an-ip"},
+            {"IPv4Gateway": None},
+        ],
+        probe=fake_probe,
+    )
+
+    assert set(probed) == {(host, port) for host in {"192.168.4.1"} for port in (23, 80, 443)}
+    assert result["ok"] is True
+    assert [item["Address"] for item in result["gateways"]] == ["192.168.4.1"]
+    assert result["gateways"][0]["OpenPorts"] == [23]
+
+
+def test_probe_router_without_gateway_does_nothing():
+    def fail(host, port):
+        raise AssertionError("no probe expected")
+
+    assert security._probe_router([], probe=fail) == {
+        "ok": True,
+        "error": None,
+        "gateways": [],
+    }
+    assert security._probe_router(
+        [{"IPv4Gateway": "203.0.113.5"}], probe=fail
+    )["gateways"] == []
+
+
+def test_posture_router_open_admin_ports_create_findings():
+    posture = _posture(
+        router={
+            "ok": True,
+            "error": None,
+            "gateways": [
+                {
+                    "Address": "192.168.1.1",
+                    "OpenPorts": [23, 80, 443],
+                    "Ports": [],
+                }
+            ],
+        }
+    )
+
+    findings = {
+        item[3]: item for item in security._posture_findings(posture)
+    }
+
+    assert findings["posture:router:192.168.1.1:23"][0] == "high"
+    assert findings["posture:router:192.168.1.1:80"][0] == "low"
+    assert "posture:router:192.168.1.1:443" not in findings
+    assert "posture:router" in security._posture_resolvable(posture)
+
+
+def test_router_findings_are_not_resolved_when_network_unavailable():
+    posture = _posture(
+        wifi={"ok": False, "interfaces": [], "gateways": [], "error": "Unavailable"},
+        router={"ok": False, "gateways": [], "error": "Unavailable"},
+    )
+
+    assert "posture:router" not in security._posture_resolvable(posture)
+
+
+def test_unavailable_shares_and_admins_expose_errors():
+    shares = security._clean_shares({
+        "ok": False,
+        "shares": [],
+        "error": "Access denied",
+    })
+    admins = security._clean_admins({
+        "ok": False,
+        "members": [],
+        "builtin_administrator": None,
+        "error": "Access denied",
+    })
+
+    assert shares == {"ok": False, "items": [], "error": "Access denied"}
+    assert admins["ok"] is False
+    assert admins["error"] == "Access denied"
+    assert admins["members"] == []
+    assert admins["builtin_administrator"] is None
+
+    posture = _posture(shares=shares, admins=admins)
+    assert "posture:share" not in security._posture_resolvable(posture)
+    assert "posture:admin" not in security._posture_resolvable(posture)
+    assert security._posture_findings(posture) == []
 
 
 def test_outdated_software_rules_are_conservative():

@@ -67,7 +67,10 @@ NEXUS is a local-first dashboard with six active modules:
   BitLocker volume protection, RDP state, non-default SMB shares, local administrator
   accounts, current Wi-Fi security plus router gateway/DNS, and outdated or
   end-of-life software versions via fixed PowerShell queries; BitLocker reads need an
-  elevated backend), and an authorized port scan limited to private ranges
+  elevated backend. A router check opens TCP connections only to this PC's private
+  default gateway on ports 23, 80 and 443 (no data sent, no login); open Telnet or
+  HTTP admin ports are flagged. Unavailable checks show as unavailable and keep their
+  previous findings instead of auto-resolving), and an authorized port scan limited to private ranges
   (max /24, fixed port list, hostnames rejected). Devices show reverse-DNS/NetBIOS
   names and the vendor behind their MAC, using a local copy of the public IEEE OUI
   registry (`backend/data/oui.csv`, refreshed monthly). Each device can carry a
@@ -350,7 +353,7 @@ All `/api` routes require a signed-in session unless noted.
 
 **Cybersecurity**
 - `GET /api/security` — overview, finding counts, latest scan snapshot
-- `POST /api/security/scan` — quick scan (ports, devices, posture, startup entries)
+- `POST /api/security/scan` - quick scan (ports, devices, posture including BitLocker, RDP, SMB shares, local admins, Wi-Fi/router, outdated software, startup entries)
 - `POST /api/security/portscan` — authorized private-range port scan
 - `GET /api/security/findings?status=open|dismissed|resolved`
 - `PATCH /api/security/findings/{id}` — dismiss or reopen
