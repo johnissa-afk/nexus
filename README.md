@@ -39,7 +39,9 @@ NEXUS is a local-first dashboard with six active modules:
   processes, sampled every 3 seconds. Read-only; telemetry stays in memory on this machine.
   Warning/critical thresholds are editable in the page and saved locally (env values only seed the first run).
 - Automation: run allowlisted jobs every N minutes, on chosen weekdays at a fixed
-  local time, or once at a specific date and time. Actions are system reports,
+  local time, once at a specific date and time, or on a 5-field cron schedule
+  (minute hour day-of-month month weekday, for example `0 9 1 * *` for 09:00 on
+  the 1st of each month, in this PC's local time). Actions are system reports,
   AI prompts, security scans, authorized QA scans, local database backups,
   backup verification, and trading digests. Jobs can be edited in place (name, action, prompt/target,
   schedule, authorization). One-off jobs pause themselves after running. Jobs are
@@ -336,7 +338,7 @@ All `/api` routes require a signed-in session unless noted.
 
 **Automation**
 - `GET /api/automations` — jobs, engine switch state, run totals, local timezone
-- `POST /api/automations` — create a job (interval, weekly time, or one-off `run_at`)
+- `POST /api/automations` — create a job (interval, weekly time, one-off `run_at`, or 5-field cron `cron_expression`)
 - `PATCH /api/automations/{id}` - rename, reschedule, authorize, enable, pause, or tune retries
 - `DELETE /api/automations/{id}` — remove a job and its run history
 - `POST /api/automations/{id}/run` - run an authorized job immediately

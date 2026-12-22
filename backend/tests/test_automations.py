@@ -1,7 +1,7 @@
 """Schedule parsing and automation validation."""
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -10,9 +10,11 @@ from app import automations, db, main, security
 
 
 def test_time_schedule_normalizes_days():
-    kind, time_of_day, days, run_at = automations.normalize_schedule(
+    kind, time_of_day, days, run_at, cron = automations.normalize_schedule(
         "time", "08:30", [5, 1, 1, 3]
     )
+
+    assert cron is None
 
     assert kind == "time"
     assert time_of_day == "08:30"
@@ -43,12 +45,13 @@ def test_once_schedule_requires_a_future_time():
             "once", None, None, "2020-01-01T00:00"
         )
 
-    kind, _, _, run_at = automations.normalize_schedule(
+    kind, _, _, run_at, cron = automations.normalize_schedule(
         "once", None, None, "2999-01-01T00:00"
     )
 
     assert kind == "once"
     assert run_at is not None
+    assert cron is None
 
 
 def test_compute_next_run_honours_weekday_and_time():
@@ -122,6 +125,151 @@ def test_compute_next_run_weekly_at_exact_minute_moves_to_next_day():
     assert next_run.astimezone(local) == datetime(
         2026, 12, 10, 17, 0, tzinfo=local
     )
+
+
+def test_cron_schedule_normalizes_and_validates():
+    kind, time_of_day, days, run_at, cron = automations.normalize_schedule(
+        "cron", None, None, None, cron_expression="  0   9 1 * *  "
+    )
+
+    assert kind == "cron"
+    assert time_of_day is None
+    assert days == "0,1,2,3,4,5,6"
+    assert run_at is None
+    assert cron == "0 9 1 * *"
+
+    for bad in (
+        "",
+        "0 9 1 *",
+        "60 9 1 * *",
+        "0 24 1 * *",
+        "0 9 0 * *",
+        "0 9 1 13 *",
+        "0 9 1 * 8",
+        "0 9 */0 * *",
+        "0 9 5-1 * *",
+        "hello",
+        "0 0 31 2 *",
+    ):
+        with pytest.raises(ValueError):
+            automations.normalize_schedule(
+                "cron", None, None, None, cron_expression=bad
+            )
+
+
+def test_compute_next_run_cron_monthly_and_weekly():
+    local = datetime.now().astimezone().tzinfo
+    after = datetime(2026, 12, 2, 12, 0, tzinfo=local)
+
+    monthly = {
+        "schedule_type": "cron",
+        "cron_expression": "0 9 1 * *",
+    }
+    next_month = datetime.fromisoformat(automations.compute_next_run(monthly, after))
+    assert next_month.astimezone(local) == datetime(2027, 1, 1, 9, 0, tzinfo=local)
+
+    weekdays = {
+        "schedule_type": "cron",
+        "cron_expression": "30 8 * * 1-5",
+    }
+    next_weekday = datetime.fromisoformat(
+        automations.compute_next_run(weekdays, after)
+    )
+    assert next_weekday.astimezone(local) == datetime(2026, 12, 3, 8, 30, tzinfo=local)
+
+
+def test_compute_next_run_cron_steps_lists_and_day_or_semantics():
+    local = datetime.now().astimezone().tzinfo
+    after = datetime(2026, 12, 2, 12, 7, tzinfo=local)
+
+    stepped = {"schedule_type": "cron", "cron_expression": "*/15 * * * *"}
+    nxt = datetime.fromisoformat(automations.compute_next_run(stepped, after))
+    assert nxt.astimezone(local) == datetime(2026, 12, 2, 12, 15, tzinfo=local)
+
+    # Both day fields restricted: matches the 13th OR any Friday.
+    either = {"schedule_type": "cron", "cron_expression": "0 0 13 * 5"}
+    nxt = datetime.fromisoformat(automations.compute_next_run(either, after))
+    assert nxt.astimezone(local) == datetime(2026, 12, 4, 0, 0, tzinfo=local)
+
+    sunday = {"schedule_type": "cron", "cron_expression": "0 6 * * 7"}
+    nxt = datetime.fromisoformat(automations.compute_next_run(sunday, after))
+    assert nxt.astimezone(local).weekday() == 6
+    assert (nxt.astimezone(local).hour, nxt.astimezone(local).minute) == (6, 0)
+
+
+def test_cron_automation_persists_next_run_and_updates():
+    automations.init_db()
+    job = automations.create_automation(
+        name="Monthly report",
+        action="monitor_report",
+        prompt="",
+        provider="ollama",
+        interval_minutes=60,
+        authorized=True,
+        enabled=True,
+        schedule_type="cron",
+        cron_expression="0 9 1 * *",
+    )
+
+    assert job["schedule_type"] == "cron"
+    assert job["cron_expression"] == "0 9 1 * *"
+    assert job["next_run_at"] is not None
+    assert job["next_run_at"].endswith("+00:00")
+
+    updated = automations.update_automation(
+        job["id"],
+        {
+            "schedule_type": "cron",
+            "cron_expression": "30 7 * * 1-5",
+        },
+    )
+    assert updated["cron_expression"] == "30 7 * * 1-5"
+
+    paused = automations.update_automation(job["id"], {"enabled": False})
+    assert paused["next_run_at"] is None
+
+    switched = automations.update_automation(
+        job["id"],
+        {
+            "schedule_type": "interval",
+            "interval_minutes": 60,
+            "enabled": True,
+        },
+    )
+    assert switched["cron_expression"] is None
+    assert switched["next_run_at"] is not None
+
+    with pytest.raises(ValueError):
+        automations.update_automation(
+            job["id"],
+            {"schedule_type": "cron", "cron_expression": "bad"},
+        )
+
+
+def test_missed_cron_run_is_skipped_and_logged():
+    automations.init_db()
+    job = automations.create_automation(
+        name="Missed cron",
+        action="backup",
+        prompt="",
+        provider="ollama",
+        interval_minutes=60,
+        authorized=True,
+        enabled=True,
+        schedule_type="cron",
+        cron_expression="0 9 * * *",
+    )
+    scheduled = automations._now() - timedelta(minutes=30)
+
+    assert job["cron_expression"] == "0 9 * * *"
+    automations._skip_missed(job, scheduled, automations._now())
+
+    runs = automations.list_runs(job["id"])
+    assert runs[0]["status"] == "skipped"
+    assert "Missed" in runs[0]["error"]
+    refreshed = automations.get_automation(job["id"])
+    assert refreshed["next_run_at"] is not None
+    assert datetime.fromisoformat(refreshed["next_run_at"]) > automations._now()
 
 
 def test_action_specific_fields_are_required():

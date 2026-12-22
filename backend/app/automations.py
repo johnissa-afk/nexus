@@ -25,7 +25,7 @@ ALLOWED_ACTIONS = (
     "trading_digest",
 )
 MAX_RUNS_PER_AUTOMATION = 50
-SCHEDULE_TYPES = ("interval", "time", "once")
+SCHEDULE_TYPES = ("interval", "time", "once", "cron")
 ALL_DAYS = "0,1,2,3,4,5,6"
 # Automatic retries only ever apply to failed runs. Delays grow with each retry.
 RETRY_DELAYS_MINUTES = (1, 5, 15)
@@ -34,6 +34,12 @@ MAX_RETRIES = len(RETRY_DELAYS_MINUTES)
 # example because the PC was off) is skipped and logged, not run late.
 MISSED_GRACE_MINUTES = 15
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+CRON_HELP = (
+    "Use a 5-field cron expression: minute hour day-of-month month weekday "
+    "(for example '0 9 1 * *' for 09:00 on the 1st of every month)."
+)
+# Covers leap-day schedules (Feb 29 can be up to 8 years apart).
+CRON_SEARCH_DAYS = 366 * 8 + 2
 
 _ACTION_CHECK = (
     "'chat', 'monitor_report', 'security_scan', 'qa_scan', 'backup', "
@@ -53,6 +59,7 @@ _AUTOMATION_COLUMNS = f"""
     time_of_day      TEXT,
     days_of_week     TEXT NOT NULL DEFAULT '0,1,2,3,4,5,6',
     run_at           TEXT,
+    cron_expression  TEXT,
     enabled          INTEGER NOT NULL DEFAULT 0,
     authorized       INTEGER NOT NULL DEFAULT 0,
     created_at       TEXT NOT NULL,
@@ -110,16 +117,16 @@ def _migrate_action_check(conn) -> None:
             """
             INSERT INTO automations_new (
                 id, name, action, prompt, target, provider, interval_minutes,
-                schedule_type, time_of_day, days_of_week, run_at, enabled,
-                authorized, created_at, updated_at, last_run_at, next_run_at,
-                then_automation_id, max_retries, notify_recovery, retry_at,
-                retry_count, failure_open
+                schedule_type, time_of_day, days_of_week, run_at,
+                cron_expression, enabled, authorized, created_at, updated_at,
+                last_run_at, next_run_at, then_automation_id, max_retries,
+                notify_recovery, retry_at, retry_count, failure_open
             )
             SELECT
                 id, name, action, COALESCE(prompt, ''),
                 COALESCE(target, ''), provider, interval_minutes, schedule_type,
-                time_of_day, days_of_week, run_at, enabled, authorized,
-                created_at, updated_at, last_run_at, next_run_at,
+                time_of_day, days_of_week, run_at, cron_expression, enabled,
+                authorized, created_at, updated_at, last_run_at, next_run_at,
                 then_automation_id, max_retries, notify_recovery, retry_at,
                 retry_count, failure_open
               FROM automations;
@@ -182,6 +189,7 @@ def init_db() -> int:
             ("time_of_day", "TEXT"),
             ("days_of_week", "TEXT NOT NULL DEFAULT '0,1,2,3,4,5,6'"),
             ("run_at", "TEXT"),
+            ("cron_expression", "TEXT"),
             ("target", "TEXT NOT NULL DEFAULT ''"),
             ("then_automation_id", "TEXT"),
             ("max_retries", "INTEGER NOT NULL DEFAULT 0"),
@@ -253,15 +261,131 @@ def _parse_run_at(value: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def _cron_field_values(field: str, name: str, low: int, high: int) -> set[int]:
+    values: set[int] = set()
+
+    for part in field.split(","):
+        part = part.strip()
+        base, slash, step_text = part.partition("/")
+
+        if not part or (slash and (not step_text.isdigit() or int(step_text) < 1)):
+            raise ValueError(f"Invalid cron {name} field '{field}'. {CRON_HELP}")
+
+        step = int(step_text) if slash else 1
+
+        if base == "*":
+            start, end = low, high
+        elif "-" in base:
+            left, _, right = base.partition("-")
+
+            if not (left.isdigit() and right.isdigit()):
+                raise ValueError(
+                    f"Invalid cron {name} field '{field}'. {CRON_HELP}"
+                )
+
+            start, end = int(left), int(right)
+        elif base.isdigit():
+            start = int(base)
+            end = high if slash else start
+        else:
+            raise ValueError(f"Invalid cron {name} field '{field}'. {CRON_HELP}")
+
+        if start < low or end > high or start > end:
+            raise ValueError(
+                f"Cron {name} must stay between {low} and {high}. {CRON_HELP}"
+            )
+
+        values.update(range(start, end + 1, step))
+
+    return values
+
+
+def _parse_cron(expression: str | None):
+    text = " ".join(str(expression or "").split())
+    fields = text.split(" ") if text else []
+
+    if len(fields) != 5:
+        raise ValueError(
+            f"Cron expressions need exactly 5 fields. {CRON_HELP}"
+        )
+
+    minutes = _cron_field_values(fields[0], "minute", 0, 59)
+    hours = _cron_field_values(fields[1], "hour", 0, 23)
+    days = _cron_field_values(fields[2], "day of month", 1, 31)
+    months = _cron_field_values(fields[3], "month", 1, 12)
+    weekdays = {
+        0 if day == 7 else day
+        for day in _cron_field_values(fields[4], "weekday", 0, 7)
+    }
+
+    return text, fields, minutes, hours, days, months, weekdays
+
+
+def _cron_next(expression: str | None, after: datetime) -> datetime:
+    """Next matching minute in this PC's local clock (DST-aware)."""
+    _, fields, minutes, hours, days, months, weekdays = _parse_cron(expression)
+    dom_any = fields[2] == "*"
+    dow_any = fields[4] == "*"
+    local_after = after.astimezone()
+    start = local_after.date()
+
+    for offset in range(0, CRON_SEARCH_DAYS):
+        day = start + timedelta(days=offset)
+
+        if day.month not in months:
+            continue
+
+        dom_match = day.day in days
+        dow_match = ((day.weekday() + 1) % 7) in weekdays
+
+        if dom_any and dow_any:
+            day_match = True
+        elif dom_any:
+            day_match = dow_match
+        elif dow_any:
+            day_match = dom_match
+        else:
+            # Standard cron: when both day fields are restricted, either may match.
+            day_match = dom_match or dow_match
+
+        if not day_match:
+            continue
+
+        for hour in sorted(hours):
+            for minute in sorted(minutes):
+                candidate = datetime(
+                    day.year, day.month, day.day, hour, minute
+                ).astimezone()
+
+                if candidate > after:
+                    return candidate.astimezone(timezone.utc)
+
+    raise ValueError(
+        "That cron expression has no upcoming run (check the day and month combination)."
+    )
+
+
+def normalize_cron(expression: str | None) -> str:
+    text, *_ = _parse_cron(expression)
+    _cron_next(text, _now())
+    return text
+
+
 def normalize_schedule(
     schedule_type: str,
     time_of_day: str | None,
     days_of_week: str | list | None,
     run_at: str | None = None,
     require_future: bool = True,
-) -> tuple[str, str | None, str, str | None]:
+    cron_expression: str | None = None,
+) -> tuple[str, str | None, str, str | None, str | None]:
     if schedule_type not in SCHEDULE_TYPES:
-        raise ValueError("Schedule type must be 'interval', 'time', or 'once'.")
+        raise ValueError(
+            "Schedule type must be 'interval', 'time', 'once', or 'cron'."
+        )
+
+    if schedule_type == "cron":
+        return schedule_type, None, ALL_DAYS, None, normalize_cron(cron_expression)
 
     if isinstance(days_of_week, (list, tuple)):
         days_of_week = ",".join(str(day) for day in days_of_week)
@@ -285,12 +409,13 @@ def normalize_schedule(
                 "That one-off time has already passed. Choose a future date and time."
             )
 
-        return schedule_type, None, ALL_DAYS, _iso(moment)
+        return schedule_type, None, ALL_DAYS, _iso(moment), None
 
     return (
         schedule_type,
         (time_of_day if schedule_type == "time" else None),
         ",".join(str(day) for day in days),
+        None,
         None,
     )
 
@@ -305,6 +430,9 @@ def compute_next_run(item: dict, after: datetime) -> str | None:
 
         moment = datetime.fromisoformat(item["run_at"])
         return _iso(moment) if moment > after else None
+
+    if schedule_type == "cron":
+        return _iso(_cron_next(item.get("cron_expression"), after))
 
     if schedule_type != "time":
         return _iso(after + timedelta(minutes=item["interval_minutes"]))
@@ -412,9 +540,20 @@ def create_automation(
     then_automation_id: str | None = None,
     max_retries: int = 0,
     notify_recovery: bool = True,
+    cron_expression: str | None = None,
 ) -> dict:
-    schedule_type, time_of_day, days_of_week, run_at = normalize_schedule(
-        schedule_type, time_of_day, days_of_week, run_at
+    (
+        schedule_type,
+        time_of_day,
+        days_of_week,
+        run_at,
+        cron_expression,
+    ) = normalize_schedule(
+        schedule_type,
+        time_of_day,
+        days_of_week,
+        run_at,
+        cron_expression=cron_expression,
     )
 
     if action not in ALLOWED_ACTIONS:
@@ -442,6 +581,7 @@ def create_automation(
         "time_of_day": time_of_day,
         "days_of_week": days_of_week,
         "run_at": run_at,
+        "cron_expression": cron_expression,
         "enabled": int(enabled),
         "authorized": int(authorized),
         "created_at": _iso(now),
@@ -463,14 +603,14 @@ def create_automation(
             INSERT INTO automations (
                 id, name, action, prompt, target, provider, interval_minutes,
                 schedule_type, time_of_day, days_of_week, run_at,
-                enabled, authorized, created_at, updated_at,
+                cron_expression, enabled, authorized, created_at, updated_at,
                 last_run_at, next_run_at, then_automation_id,
                 max_retries, notify_recovery, retry_at, retry_count,
                 failure_open
             ) VALUES (
                 :id, :name, :action, :prompt, :target, :provider, :interval_minutes,
                 :schedule_type, :time_of_day, :days_of_week, :run_at,
-                :enabled, :authorized, :created_at, :updated_at,
+                :cron_expression, :enabled, :authorized, :created_at, :updated_at,
                 :last_run_at, :next_run_at, :then_automation_id,
                 :max_retries, :notify_recovery, :retry_at, :retry_count,
                 :failure_open
@@ -563,18 +703,20 @@ def update_automation(automation_id: str, changes: dict) -> dict | None:
         merged["time_of_day"],
         merged["days_of_week"],
         merged["run_at"],
+        merged["cron_expression"],
     ) = normalize_schedule(
         merged["schedule_type"],
         merged.get("time_of_day"),
         merged.get("days_of_week"),
         merged.get("run_at"),
         require_future=bool(merged["enabled"]),
+        cron_expression=merged.get("cron_expression"),
     )
 
     now = _now()
     schedule_keys = (
         "interval_minutes", "schedule_type", "time_of_day",
-        "days_of_week", "run_at",
+        "days_of_week", "run_at", "cron_expression",
     )
     schedule_changed = any(merged[key] != current[key] for key in schedule_keys)
     becoming_enabled = merged["enabled"] and not current["enabled"]
@@ -596,7 +738,8 @@ def update_automation(automation_id: str, changes: dict) -> dict | None:
             UPDATE automations
                SET name = ?, action = ?, prompt = ?, target = ?, provider = ?,
                    interval_minutes = ?, schedule_type = ?, time_of_day = ?,
-                   days_of_week = ?, run_at = ?, enabled = ?, authorized = ?,
+                   days_of_week = ?, run_at = ?, cron_expression = ?,
+                   enabled = ?, authorized = ?,
                    updated_at = ?, next_run_at = ?, then_automation_id = ?,
                    max_retries = ?, notify_recovery = ?, retry_at = ?,
                    retry_count = ?
@@ -613,6 +756,7 @@ def update_automation(automation_id: str, changes: dict) -> dict | None:
                 merged["time_of_day"],
                 merged["days_of_week"],
                 merged["run_at"],
+                merged["cron_expression"],
                 int(merged["enabled"]),
                 int(merged["authorized"]),
                 _iso(now),
@@ -668,7 +812,7 @@ def due_automations() -> list[dict]:
         item = _as_automation(row)
         scheduled = datetime.fromisoformat(item["next_run_at"])
 
-        if item["schedule_type"] in ("time", "once") and now - scheduled > timedelta(minutes=MISSED_GRACE_MINUTES):
+        if item["schedule_type"] in ("time", "once", "cron") and now - scheduled > timedelta(minutes=MISSED_GRACE_MINUTES):
             _skip_missed(item, scheduled, now)
             continue
 

@@ -66,6 +66,7 @@ def _automation_payload(item: dict, names: dict[str, str]) -> dict:
         "time_of_day": item.get("time_of_day"),
         "days_of_week": item.get("days_of_week") or "0,1,2,3,4,5,6",
         "run_at": item.get("run_at"),
+        "cron_expression": item.get("cron_expression"),
         "then_automation_name": names.get(item.get("then_automation_id") or ""),
         "enabled": bool(item.get("enabled")),
         "authorized": bool(item.get("authorized")),
@@ -155,6 +156,7 @@ def _import_automations(items, warnings: list[str]) -> tuple[int, dict[str, str]
                 time_of_day=raw.get("time_of_day"),
                 days_of_week=raw.get("days_of_week"),
                 run_at=raw.get("run_at"),
+                cron_expression=raw.get("cron_expression"),
                 target=_text(raw.get("target"), 500),
                 max_retries=int(raw.get("max_retries") or 0),
                 notify_recovery=(

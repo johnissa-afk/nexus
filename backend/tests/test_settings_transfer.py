@@ -329,6 +329,43 @@ def test_import_skips_a_one_off_time_that_already_passed():
     assert any("already passed" in warning for warning in result["warnings"])
 
 
+def test_export_and_import_preserve_cron_schedules():
+    _init()
+    _automation(
+        "Monthly report",
+        schedule_type="cron",
+        cron_expression="0 9 1 * *",
+    )
+
+    exported = settings.export_settings()
+    job = next(item for item in exported["automations"] if item["name"] == "Monthly report")
+    assert job["cron_expression"] == "0 9 1 * *"
+
+    result = settings.import_settings(
+        {
+            "format": "nexus-settings",
+            "version": 1,
+            "automations": [
+                {
+                    "name": "Imported cron",
+                    "action": "monitor_report",
+                    "provider": "ollama",
+                    "schedule_type": "cron",
+                    "cron_expression": "30 8 * * 1-5",
+                }
+            ],
+        }
+    )
+
+    assert result["automations_created"] == 1
+    imported = next(
+        job for job in automations.list_automations() if job["name"] == "Imported cron"
+    )
+    assert imported["schedule_type"] == "cron"
+    assert imported["cron_expression"] == "30 8 * * 1-5"
+    assert imported["authorized"] is False
+
+
 @pytest.mark.parametrize(
     "payload,message",
     [

@@ -22,10 +22,11 @@ class AutomationCreate(BaseModel):
     target: str = Field(default="", max_length=500)
     provider: Literal["ollama", "openai", "gemini"] = "ollama"
     interval_minutes: int = Field(default=60, ge=1, le=10080)
-    schedule_type: Literal["interval", "time", "once"] = "interval"
+    schedule_type: Literal["interval", "time", "once", "cron"] = "interval"
     time_of_day: str | None = Field(default=None, max_length=5)
     days_of_week: list[int] | None = Field(default=None, max_length=7)
     run_at: str | None = Field(default=None, max_length=32)
+    cron_expression: str | None = Field(default=None, max_length=120)
     authorized: bool = False
     enabled: bool = False
     then_automation_id: str | None = Field(default=None, max_length=64)
@@ -40,10 +41,11 @@ class AutomationUpdate(BaseModel):
     target: str | None = Field(default=None, max_length=500)
     provider: Literal["ollama", "openai", "gemini"] | None = None
     interval_minutes: int | None = Field(default=None, ge=1, le=10080)
-    schedule_type: Literal["interval", "time", "once"] | None = None
+    schedule_type: Literal["interval", "time", "once", "cron"] | None = None
     time_of_day: str | None = Field(default=None, max_length=5)
     days_of_week: list[int] | None = Field(default=None, max_length=7)
     run_at: str | None = Field(default=None, max_length=32)
+    cron_expression: str | None = Field(default=None, max_length=120)
     authorized: bool | None = None
     enabled: bool | None = None
     then_automation_id: str | None = Field(default=None, max_length=64)
@@ -102,6 +104,7 @@ def create_router(
                 request.then_automation_id,
                 request.max_retries,
                 request.notify_recovery,
+                request.cron_expression,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc

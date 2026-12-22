@@ -277,4 +277,96 @@ describe('Automations templates and chaining', () => {
       expect(body.notify_recovery).toBe(true)
     })
   })
+
+  it('creates a job from a cron expression preset', async () => {
+    const user = userEvent.setup()
+    render(<Automations />)
+
+    await screen.findByText('TEMPLATES')
+    await user.type(screen.getByLabelText('NAME'), 'Monthly report')
+    await user.click(screen.getByRole('button', { name: 'Cron expression' }))
+    await user.click(screen.getByRole('button', { name: 'Monthly · 1st at 09:00' }))
+    expect(screen.getByLabelText('CRON EXPRESSION')).toHaveValue('0 9 1 * *')
+    await user.click(screen.getByRole('checkbox', { name: /I authorize this automation/i }))
+    await user.click(screen.getByRole('button', { name: /CREATE & ENABLE/i }))
+
+    await waitFor(() => {
+      const post = vi.mocked(apiFetch).mock.calls.find(
+        ([url, init]) => url === '/api/automations' && init?.method === 'POST'
+      )
+      expect(post).toBeTruthy()
+      const body = JSON.parse(post[1].body)
+      expect(body.schedule_type).toBe('cron')
+      expect(body.cron_expression).toBe('0 9 1 * *')
+      expect(body.time_of_day).toBeNull()
+      expect(body.run_at).toBeNull()
+    })
+  })
+
+  it('shows and edits a cron schedule', async () => {
+    const automation = {
+      id: 'job4',
+      name: 'Weekday digest',
+      action: 'monitor_report',
+      prompt: '',
+      target: '',
+      provider: 'ollama',
+      interval_minutes: 60,
+      schedule_type: 'cron',
+      time_of_day: null,
+      days_of_week: '0,1,2,3,4,5,6',
+      run_at: null,
+      cron_expression: '30 8 * * 1-5',
+      enabled: true,
+      authorized: true,
+      last_run_at: null,
+      next_run_at: '2026-12-14T06:30:00+00:00',
+      last_status: null,
+      last_error: null,
+      run_count: 0,
+      then_automation_id: null,
+      max_retries: 0,
+      notify_recovery: true
+    }
+
+    vi.mocked(apiFetch).mockImplementation(async (url, init) => {
+      if (url === '/api/automations') {
+        return response({
+          automations: [automation],
+          stats: { enabled: 1, runs: 0 },
+          engine_enabled: true,
+          timezone: 'UTC+02:00'
+        })
+      }
+
+      if (url === '/api/automations/job4' && init?.method === 'PATCH') {
+        return response({ ...automation })
+      }
+
+      return response({}, { ok: false, status: 404 })
+    })
+
+    const user = userEvent.setup()
+    render(<Automations />)
+
+    expect(await screen.findByText('cron 30 8 * * 1-5')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /EDIT/i }))
+
+    const editForm = document.querySelector('.automation-edit')
+    const cronInput = within(editForm).getByLabelText('CRON EXPRESSION')
+    expect(cronInput).toHaveValue('30 8 * * 1-5')
+    await user.clear(cronInput)
+    await user.type(cronInput, '0 9 1 * *')
+    await user.click(within(editForm).getByRole('button', { name: /SAVE CHANGES/i }))
+
+    await waitFor(() => {
+      const patch = vi.mocked(apiFetch).mock.calls.find(
+        ([url, init]) => url === '/api/automations/job4' && init?.method === 'PATCH'
+      )
+      expect(patch).toBeTruthy()
+      const body = JSON.parse(patch[1].body)
+      expect(body.schedule_type).toBe('cron')
+      expect(body.cron_expression).toBe('0 9 1 * *')
+    })
+  })
 })

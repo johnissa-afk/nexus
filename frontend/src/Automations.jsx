@@ -113,6 +113,13 @@ const INTERVALS = [
   { label: '1 day', value: 1440 }
 ]
 
+const CRON_PRESETS = [
+  { label: 'Monthly · 1st at 09:00', value: '0 9 1 * *' },
+  { label: 'Weekly · Mon 09:00', value: '0 9 * * 1' },
+  { label: 'Weekdays · 08:30', value: '30 8 * * 1-5' },
+  { label: 'Every 15 min', value: '*/15 * * * *' }
+]
+
 function parseDate(value) {
   if (!value) return null
 
@@ -199,6 +206,10 @@ function formatSchedule(automation) {
     return `once on ${label}`
   }
 
+  if (automation.schedule_type === 'cron') {
+    return `cron ${automation.cron_expression || ''}`.trim()
+  }
+
   if (automation.schedule_type !== 'time') {
     return `every ${formatInterval(automation.interval_minutes)}`
   }
@@ -262,6 +273,7 @@ export default function Automations() {
     time_of_day: '08:00',
     days_of_week: ALL_DAYS,
     run_at: defaultRunAt(),
+    cron_expression: '0 9 1 * *',
     authorized: false,
     then_automation_id: '',
     max_retries: 0,
@@ -345,6 +357,11 @@ export default function Automations() {
       return
     }
 
+    if (form.schedule_type === 'cron' && !form.cron_expression.trim()) {
+      setActionError('Enter a cron expression.')
+      return
+    }
+
     setActionError(null)
     setBusyFor('create', true)
 
@@ -363,6 +380,9 @@ export default function Automations() {
           time_of_day: form.schedule_type === 'time' ? form.time_of_day : null,
           days_of_week: form.days_of_week,
           run_at: form.schedule_type === 'once' ? form.run_at : null,
+          cron_expression: form.schedule_type === 'cron'
+            ? form.cron_expression.trim()
+            : null,
           authorized: form.authorized,
           enabled: form.authorized,
           then_automation_id: form.then_automation_id || null,
@@ -387,6 +407,7 @@ export default function Automations() {
         time_of_day: '08:00',
         days_of_week: ALL_DAYS,
         run_at: defaultRunAt(),
+        cron_expression: '0 9 1 * *',
         authorized: false,
         then_automation_id: '',
         max_retries: 0,
@@ -544,6 +565,7 @@ export default function Automations() {
       run_at: automation.run_at
         ? toInputValue(new Date(automation.run_at))
         : defaultRunAt(),
+      cron_expression: automation.cron_expression || '0 9 1 * *',
       authorized: automation.authorized,
       then_automation_id: automation.then_automation_id || '',
       max_retries: automation.max_retries ?? 0,
@@ -593,6 +615,11 @@ export default function Automations() {
       return
     }
 
+    if (editForm.schedule_type === 'cron' && !editForm.cron_expression.trim()) {
+      setEditError('Enter a cron expression.')
+      return
+    }
+
     setEditError(null)
     setBusyFor(automation.id, true)
 
@@ -611,6 +638,9 @@ export default function Automations() {
           time_of_day: editForm.schedule_type === 'time' ? editForm.time_of_day : null,
           days_of_week: editForm.days_of_week,
           run_at: editForm.schedule_type === 'once' ? editForm.run_at : null,
+          cron_expression: editForm.schedule_type === 'cron'
+            ? editForm.cron_expression.trim()
+            : null,
           authorized: editForm.authorized,
           enabled: editForm.authorized && automation.enabled,
           then_automation_id: editForm.then_automation_id || '',
@@ -799,6 +829,13 @@ export default function Automations() {
             >
               Once at a date &amp; time
             </button>
+            <button
+              type="button"
+              className={form.schedule_type === 'cron' ? 'preset active' : 'preset'}
+              onClick={() => setForm(prev => ({ ...prev, schedule_type: 'cron' }))}
+            >
+              Cron expression
+            </button>
           </div>
 
           {form.schedule_type === 'interval' ? (
@@ -871,6 +908,52 @@ export default function Automations() {
               </div>
               <p className="muted">
                 Runs within 15 minutes of the set time still fire; if NEXUS was off longer than that, the run is skipped and logged instead of running late.
+              </p>
+            </>
+          ) : form.schedule_type === 'cron' ? (
+            <>
+              <div className="interval-row">
+                <input
+                  id="automation-cron"
+                  aria-label="CRON EXPRESSION"
+                  type="text"
+                  spellCheck="false"
+                  placeholder="0 9 1 * *"
+                  value={form.cron_expression}
+                  onChange={event =>
+                    setForm(prev => ({
+                      ...prev,
+                      cron_expression: event.target.value
+                    }))}
+                />
+                <span className="muted">
+                  {timezone ? `${timezone} (this PC's clock)` : "this PC's clock"}
+                </span>
+              </div>
+              <div className="interval-presets">
+                {CRON_PRESETS.map(preset => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    className={
+                      form.cron_expression.trim() === preset.value
+                        ? 'preset active'
+                        : 'preset'
+                    }
+                    onClick={() =>
+                      setForm(prev => ({
+                        ...prev,
+                        cron_expression: preset.value
+                      }))}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <p className="muted">
+                Five fields: minute hour day-of-month month weekday
+                (weekday 0 or 7 is Sunday; <code>*</code> means any). Local time;
+                runs missed by more than 15 minutes are skipped and logged.
               </p>
             </>
           ) : (
@@ -1170,6 +1253,17 @@ export default function Automations() {
                       >
                         Once at a date &amp; time
                       </button>
+                      <button
+                        type="button"
+                        className={editForm.schedule_type === 'cron' ? 'preset active' : 'preset'}
+                        onClick={() =>
+                          setEditForm(prev => ({
+                            ...prev,
+                            schedule_type: 'cron'
+                          }))}
+                      >
+                        Cron expression
+                      </button>
                     </div>
 
                     {editForm.schedule_type === 'interval' ? (
@@ -1218,6 +1312,46 @@ export default function Automations() {
                                 }))}
                             >
                               {label}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    ) : editForm.schedule_type === 'cron' ? (
+                      <>
+                        <div className="interval-row">
+                          <input
+                            aria-label="CRON EXPRESSION"
+                            type="text"
+                            spellCheck="false"
+                            placeholder="0 9 1 * *"
+                            value={editForm.cron_expression}
+                            onChange={event =>
+                              setEditForm(prev => ({
+                                ...prev,
+                                cron_expression: event.target.value
+                              }))}
+                          />
+                          <span className="muted">
+                            {timezone ? `${timezone} (this PC's clock)` : "this PC's clock"}
+                          </span>
+                        </div>
+                        <div className="interval-presets">
+                          {CRON_PRESETS.map(preset => (
+                            <button
+                              key={preset.value}
+                              type="button"
+                              className={
+                                editForm.cron_expression.trim() === preset.value
+                                  ? 'preset active'
+                                  : 'preset'
+                              }
+                              onClick={() =>
+                                setEditForm(prev => ({
+                                  ...prev,
+                                  cron_expression: preset.value
+                                }))}
+                            >
+                              {preset.label}
                             </button>
                           ))}
                         </div>

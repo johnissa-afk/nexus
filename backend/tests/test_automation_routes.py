@@ -136,6 +136,26 @@ def test_automation_routes_are_reachable_through_the_app(monkeypatch):
                     "days_of_week": [1, 3],
                 },
             )
+            results["bad_cron"] = await client.post(
+                "/api/automations",
+                json={
+                    "name": "Bad cron",
+                    "action": "monitor_report",
+                    "schedule_type": "cron",
+                    "cron_expression": "not a cron",
+                },
+            )
+            results["created_cron"] = await client.post(
+                "/api/automations",
+                json={
+                    "name": "Monthly report",
+                    "action": "monitor_report",
+                    "authorized": True,
+                    "enabled": True,
+                    "schedule_type": "cron",
+                    "cron_expression": "  0 9 1 * *  ",
+                },
+            )
             results["bad_update"] = await client.patch(
                 f"/api/automations/{authorized['id']}",
                 json={"name": "   "},
@@ -236,6 +256,15 @@ def test_automation_routes_are_reachable_through_the_app(monkeypatch):
     assert created["days_of_week"] == "1,3"
     assert created["authorized"] is True
     assert created["enabled"] is True
+
+    assert results["bad_cron"].status_code == 400
+    assert "cron" in results["bad_cron"].json()["detail"].lower()
+    assert results["created_cron"].status_code == 201
+    created_cron = results["created_cron"].json()
+    assert created_cron["schedule_type"] == "cron"
+    assert created_cron["cron_expression"] == "0 9 1 * *"
+    assert created_cron["enabled"] is True
+    assert created_cron["next_run_at"] is not None
 
     assert results["bad_update"].status_code == 400
     assert (
