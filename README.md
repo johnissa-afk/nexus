@@ -21,7 +21,12 @@ NEXUS is a local-first dashboard with six active modules:
   the next scheduled job, portfolio/P&L, QA scores, and system load, so questions
   about your own dashboard are answered from current data rather than guesses.
   The snapshot is cached briefly, contains no credentials or message content,
-  and can be disabled with `JARVIS_LIVE_CONTEXT=false`.
+  and can be disabled with `JARVIS_LIVE_CONTEXT=false`. Confirmed actions run by
+  JARVIS are recorded in local decision memory and summarized as recent history
+  in later prompts; chat responses include a `timings_ms` breakdown for context
+  building, model reply, and total time. The action registry, previews, intent
+  suggestions, context retrieval, memory, and execution live in
+  `backend/app/jarvis/`.
 - Conversations and messages persisted locally in SQLite (`backend/data/nexus.db`).
 - Conversation picker, new-chat, and delete controls in the JARVIS panel.
 - Command palette (`Ctrl+K` or the SEARCH button): jump to any module, start a chat,
@@ -309,11 +314,28 @@ Build a clean zip from the repository root:
 ```powershell
 .\scripts\package-release.ps1
 ```
-The script rebuilds `frontend/dist` from scratch, excludes `.venv`, `node_modules`,
-`__pycache__`, `.env`, databases, and backups, and includes an empty
-`backend/data` directory for first-run state. The output is
-`release/NEXUS-v<version>.zip` (git-ignored). Pass `-OutputDirectory` to write it
-somewhere else.
+The script installs from `package-lock.json` with `npm ci`, rebuilds
+`frontend/dist` from scratch, excludes `.venv`, `node_modules`, `__pycache__`,
+`.env`, databases, and backups, and includes an empty `backend/data` directory
+for first-run state. The output is `release/NEXUS-v<version>.zip` with a
+companion `.sha256` file (both git-ignored). Pass `-OutputDirectory` to write it
+somewhere else, or `-SkipInstall` when `npm ci` already ran.
+
+Releases are reproducible: every archive entry gets the source commit time
+(or `SOURCE_DATE_EPOCH` / `-SourceDateEpoch`), entries are sorted and use
+forward slashes, and `BUILD-INFO.json` records version, commit, commit time,
+and dirty state. Rebuilding the same commit twice produces the same SHA256.
+For a tagged release use:
+```powershell
+.\scripts\package-release.ps1 -RequireTag
+.\scripts\verify-release.ps1 -ZipPath .\release\NEXUS-v0.12.0.zip
+```
+`-RequireTag` refuses to build unless `HEAD` is tagged `v<version>` and the
+worktree is clean. `verify-release.ps1` checks the checksum, required files,
+forbidden files, fixed timestamps, and version consistency across
+`BUILD-INFO.json`, `package.json`, `meta.py`, and `CHANGELOG.md`. The
+`.github/workflows/release.yml` workflow runs the test suites, builds the archive
+twice on a `v*` tag, verifies both, compares hashes, and uploads the artifact.
 
 ## Key endpoints
 
@@ -554,7 +576,8 @@ NEXUS/
       notifications.py   best-effort Windows toast alerts
       alerts.py          shared threshold/event rule engine
       trends.py          trend samples and weekly deltas
-      jarvis_actions.py  allowlisted JARVIS actions and confirmation
+      jarvis_actions.py  compatibility shim for the JARVIS action registry
+      jarvis/            JARVIS registry, previews, intent, context, memory, execution
       monitor.py         psutil telemetry
       automations.py     automation storage and scheduling
       security.py        local/network security checks
@@ -584,7 +607,9 @@ NEXUS/
       JarvisActions.jsx
       styles.css
   scripts/
-    package-release.ps1  clean release zip builder
+    package-release.ps1  clean, reproducible release zip builder
+    verify-release.ps1   checksum, contents, timestamp, and version verifier
+  CHANGELOG.md
   .gitignore
 ```
 

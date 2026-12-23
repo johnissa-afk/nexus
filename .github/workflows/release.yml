@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install backend dependencies
+        run: python -m pip install -r backend/requirements-dev.txt
+
+      - name: Lint backend
+        working-directory: backend
+        run: python -m ruff check .
+
+      - name: Test backend
+        working-directory: backend
+        run: python -m pytest
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint frontend
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Test frontend
+        working-directory: frontend
+        run: npm test
+
+      - name: Build release A
+        run: .\scripts\package-release.ps1 -RequireTag -SkipInstall -OutputDirectory "${{ runner.temp }}\release-a"
+
+      - name: Build release B
+        run: .\scripts\package-release.ps1 -RequireTag -SkipInstall -OutputDirectory "${{ runner.temp }}\release-b"
+
+      - name: Verify archive and reproducibility
+        shell: pwsh
+        run: |
+          $a = Get-ChildItem "${{ runner.temp }}\release-a\NEXUS-v*.zip"
+          $b = Get-ChildItem "${{ runner.temp }}\release-b\NEXUS-v*.zip"
+          if (-not $a -or -not $b) { throw "Release archive was not produced." }
+          .\scripts\verify-release.ps1 -ZipPath $a.FullName
+          .\scripts\verify-release.ps1 -ZipPath $b.FullName
+          $hashA = (Get-FileHash -LiteralPath $a.FullName -Algorithm SHA256).Hash
+          $hashB = (Get-FileHash -LiteralPath $b.FullName -Algorithm SHA256).Hash
+          if ($hashA -ne $hashB) {
+            throw "Release archive is not reproducible: $hashA != $hashB"
+          }
+          Write-Host "Reproducible archive: $hashA"
+          Copy-Item -LiteralPath $a.FullName -Destination "${{ runner.temp }}\release-a\NEXUS.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-release
+          path: |
+            ${{ runner.temp }}/release-a/NEXUS.zip
+            ${{ runner.temp }}/release-a/*.sha256
+          if-no-files-found: error
