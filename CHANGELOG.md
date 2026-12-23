@@ -3,7 +3,7 @@
 All notable changes to NEXUS are recorded here. Versions match
 `backend/app/meta.py` and `frontend/package.json`.
 
-## [0.12.0] - 2026-12-23
+## [0.13.0] - 2026-12-23
 
 ### Added
 
@@ -36,7 +36,6 @@ All notable changes to NEXUS are recorded here. Versions match
 - WebAuthn login now uses the same failure throttling as password login.
 - System Monitor process CPU sampling uses a single attribute pass.
 
-## [0.11.0]
+## [0.12.0]
 
-- Previous milestone: alerts, trends, trade journal, and expanded automation
-  schedules.
+- Alerts, trends, trade journal, and expanded automation schedules.

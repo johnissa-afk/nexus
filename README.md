@@ -8,7 +8,7 @@ NEXUS is a local-first dashboard with six active modules:
 5. Trading Intelligence (simulator and Alpaca paper by default; live is opt-in)
 6. System Monitor
 
-## Current milestone (v0.12.0)
+## Current milestone (v0.13.0)
 - React dashboard with all six modules active. Sensitive modules stay behind
   explicit authorization, typed confirmations, or both.
 - FastAPI backend with chat, conversation, telemetry, automation, security, QA,
@@ -328,7 +328,7 @@ and dirty state. Rebuilding the same commit twice produces the same SHA256.
 For a tagged release use:
 ```powershell
 .\scripts\package-release.ps1 -RequireTag
-.\scripts\verify-release.ps1 -ZipPath .\release\NEXUS-v0.12.0.zip
+.\scripts\verify-release.ps1 -ZipPath .\release\NEXUS-v0.13.0.zip
 ```
 `-RequireTag` refuses to build unless `HEAD` is tagged `v<version>` and the
 worktree is clean. `verify-release.ps1` checks the checksum, required files,
