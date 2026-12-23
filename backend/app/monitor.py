@@ -161,6 +161,11 @@ _last_cpu_times = None
 _last_cpu_times_percpu = None
 _proc_prev: dict[int, tuple[float, float]] = {}
 _prev_pruned_at = 0.0
+# Listing every process on Windows is expensive (one handle per process).
+# Process rows change slowly, so reuse the last sample briefly; CPU, memory,
+# disk, and network metrics still refresh on every snapshot().
+PROCESS_TTL_SECONDS = max(0.0, float(os.getenv("MONITOR_PROCESS_TTL", "8")))
+_process_cache: dict = {"at": 0.0, "rows": []}
 
 _quick_lock = threading.Lock()
 _quick_at = None
@@ -218,10 +223,17 @@ def _prime() -> None:
 def _processes(now: float) -> list[dict]:
     global _prev_pruned_at
 
+    cached = _process_cache["rows"]
+    if cached and now - _process_cache["at"] < PROCESS_TTL_SECONDS:
+        return [dict(row) for row in cached]
+
     rows = []
+    # memory_percent() re-reads total RAM for every process on Windows; read it
+    # once and derive the share from the RSS we already fetched.
+    total_memory = psutil.virtual_memory().total
 
     for proc in psutil.process_iter(
-        ["pid", "name", "status", "memory_info", "memory_percent"]
+        ["pid", "name", "status", "memory_info", "cpu_times"]
     ):
         try:
             info = proc.info
@@ -230,7 +242,9 @@ def _processes(now: float) -> list[dict]:
             if proc.pid == 0 or info.get("name") == "System Idle Process":
                 continue
 
-            times = proc.cpu_times()
+            times = info.get("cpu_times")
+            if times is None:
+                continue
             total_time = times.user + times.system
             previous = _proc_prev.get(proc.pid)
 
@@ -247,16 +261,19 @@ def _processes(now: float) -> list[dict]:
             _proc_prev[proc.pid] = (total_time, now)
 
             memory = info.get("memory_info")
+            rss = memory.rss if memory else 0
+            percent = (
+                round(rss / total_memory * 100.0, 1)
+                if total_memory else 0.0
+            )
 
             rows.append({
                 "pid": proc.pid,
                 "name": info.get("name") or "unknown",
                 "status": info.get("status") or "",
                 "cpu": round(cpu, 1),
-                "memory_mb": _mb(memory.rss) if memory else 0.0,
-                "memory_percent": round(
-                    info.get("memory_percent") or 0.0, 1
-                ),
+                "memory_mb": _mb(rss),
+                "memory_percent": percent,
             })
 
         except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -272,7 +289,9 @@ def _processes(now: float) -> list[dict]:
         _prev_pruned_at = now
 
     rows.sort(key=lambda item: (item["cpu"], item["memory_mb"]), reverse=True)
-    return rows[:8]
+    top = rows[:8]
+    _process_cache.update({"at": now, "rows": top})
+    return [dict(row) for row in top]
 
 
 def _disks() -> list[dict]:
