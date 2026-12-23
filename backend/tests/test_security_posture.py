@@ -363,6 +363,7 @@ def test_collect_posture_parses_all_scripts(monkeypatch):
         return port == 80
 
     monkeypatch.setattr(security, "_tcp_open", fake_tcp)
+    monkeypatch.setattr(security, "IS_WINDOWS", True)
 
     posture = security.collect_posture()
 
@@ -423,6 +424,7 @@ def test_bitlocker_access_denied_is_not_reported_as_off(monkeypatch):
     monkeypatch.setattr(
         security, "_run_powershell", lambda script, timeout: responses.get(script)
     )
+    monkeypatch.setattr(security, "IS_WINDOWS", True)
 
     posture = security.collect_posture()
 
