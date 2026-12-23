@@ -437,19 +437,34 @@ async def webauthn_login_options():
 
 
 @router.post("/api/auth/webauthn/login/verify")
-async def webauthn_login_verify(body: WebAuthnVerifyBody, response: Response):
+async def webauthn_login_verify(
+    body: WebAuthnVerifyBody, request: Request, response: Response
+):
     if not auth.ENABLED:
         raise _bad_request(ValueError("Authentication is disabled."))
+
+    key = f"webauthn:{_client_ip(request)}"
+    remaining = auth.retry_after(key)
+
+    if remaining > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many attempts. Try again in {int(remaining) + 1}s.",
+            headers={"Retry-After": str(int(remaining) + 1)},
+        )
 
     try:
         user = await asyncio.to_thread(
             auth.finish_authentication, body.challenge_id, body.credential
         )
     except ValueError as error:
+        auth.record_failure(key)
         raise _bad_request(error) from error
     except Exception as error:
+        auth.record_failure(key)
         raise _webauthn_failure(error) from error
 
+    auth.clear_failures(key)
     token = await asyncio.to_thread(auth.start_session, user["id"])
     _set_session_cookie(response, token)
     return {
