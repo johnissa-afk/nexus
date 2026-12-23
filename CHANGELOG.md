@@ -3,7 +3,7 @@
 All notable changes to NEXUS are recorded here. Versions match
 `backend/app/meta.py` and `frontend/package.json`.
 
-## [0.13.0] - 2026-12-23
+## [0.13.1] - 2026-12-23
 
 ### Added
 
