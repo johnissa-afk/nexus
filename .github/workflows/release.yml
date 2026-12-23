@@ -87,7 +87,7 @@ jobs:
           }
           finally {
             $zip.Dispose()
-        }
+          }
           if (-not $a -or -not $b) { throw "Release archive was not produced." }
           .\scripts\verify-release.ps1 -ZipPath $a.FullName
           .\scripts\verify-release.ps1 -ZipPath $b.FullName
