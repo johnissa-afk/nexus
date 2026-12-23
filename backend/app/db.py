@@ -57,6 +57,18 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_conversation
     ON messages (conversation_id, id);
+
+CREATE TABLE IF NOT EXISTS jarvis_decisions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    action      TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    module      TEXT NOT NULL DEFAULT 'system',
+    output      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_jarvis_decisions_created
+    ON jarvis_decisions (id DESC);
 """
 
 

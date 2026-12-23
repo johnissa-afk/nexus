@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import os
-import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -20,8 +19,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from openai import AsyncOpenAI
 
 from . import (
-    alerts, auth, automations, db, monitor, notifications, oui, providers, qa,
-    runtime, security, trading, trends,
+    alerts, auth, automations, db, jarvis, monitor, notifications, oui, providers,
+    qa, runtime, security, trading, trends,
 )
 from .meta import APP_NAME, APP_VERSION
 from .providers import ProviderFailure
@@ -896,90 +895,103 @@ app.include_router(trend_routes.create_router(_capture_trend))
 # ---------------------------------------------------------- JARVIS actions
 
 
-async def _execute_jarvis_action(preview: dict) -> dict:
-    action = preview["action"]
-    output = ""
+async def _jarvis_run_automation(preview: dict) -> str:
+    if not AUTOMATIONS_ENABLED:
+        raise HTTPException(403, "Automation engine is disabled.")
 
-    if action == "automation":
-        if not AUTOMATIONS_ENABLED:
-            raise HTTPException(403, "Automation engine is disabled.")
+    automation_id = preview["automation_id"]
+    job = await asyncio.to_thread(automations.get_automation, automation_id)
 
-        automation_id = preview["automation_id"]
-        job = await asyncio.to_thread(automations.get_automation, automation_id)
+    if job is None:
+        raise HTTPException(404, "Automation not found.")
+    if not job["authorized"]:
+        raise HTTPException(403, "Automation is not authorized.")
+    if automation_id in runtime.running_jobs:
+        raise HTTPException(409, "Automation is already running.")
 
-        if job is None:
-            raise HTTPException(404, "Automation not found.")
-        if not job["authorized"]:
-            raise HTTPException(403, "Automation is not authorized.")
-        if automation_id in runtime.running_jobs:
-            raise HTTPException(409, "Automation is already running.")
+    runtime.running_jobs.add(automation_id)
 
-        runtime.running_jobs.add(automation_id)
+    try:
+        run = await _execute_job(job, "jarvis")
+    finally:
+        runtime.running_jobs.discard(automation_id)
 
-        try:
-            run = await _execute_job(job, "jarvis")
-        finally:
-            runtime.running_jobs.discard(automation_id)
-
-        output = (run or {}).get("output") or (
-            f"Run finished with status {(run or {}).get('status', 'unknown')}."
-        )
-    elif action == "security_scan":
-        if security.scan_lock.locked():
-            raise HTTPException(409, "A security scan is already running.")
-
-        async with security.scan_lock:
-            result = await security.run_quick_scan()
-
-        output = f"Security scan complete: {result['summary']}"
-    elif action == "qa_scan":
-        try:
-            started = await qa.start_scan(
-                preview["target"], authorized=True, max_pages=10
-            )
-        except qa.ScanError as exc:
-            raise HTTPException(409, str(exc)) from exc
-
-        output = (
-            f"QA scan started for {started['url']} (scan {started['scan_id']}). "
-            "Results appear in the QA Scanner module."
-        )
-    elif action == "backup":
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        result = await asyncio.to_thread(
-            db.backup_database,
-            db.BACKUP_DIR / f"nexus-{stamp}-{uuid.uuid4().hex[:6]}.db",
-        )
-        await asyncio.to_thread(db.prune_backups)
-        output = (
-            f"Backup saved: {result['name']} "
-            f"({result['size'] / 1024:.1f} KB)."
-        )
-    elif action == "backup_verify":
-        result = await asyncio.to_thread(db.verify_latest_backup)
-        output = (
-            f"Backup verified: {result['name']} "
-            f"({result['integrity']}, restore test {result['restore_test']})."
-        )
-    elif action == "monitor_report":
-        snapshot = await asyncio.to_thread(monitor.snapshot)
-        output = _format_monitor_report(snapshot)
-    else:
-        raise HTTPException(400, "That action is not allowlisted.")
-
-    await asyncio.to_thread(
-        notifications.notify,
-        f"JARVIS action: {preview['title']}",
-        " ".join(output.split())[:200],
-        preview.get("module") or "system",
+    return (run or {}).get("output") or (
+        f"Run finished with status {(run or {}).get('status', 'unknown')}."
     )
 
-    return {
-        "action": action,
-        "automation_id": preview.get("automation_id"),
-        "title": preview["title"],
-        "output": output,
-    }
+
+async def _jarvis_run_security_scan(preview: dict) -> str:
+    if security.scan_lock.locked():
+        raise HTTPException(409, "A security scan is already running.")
+
+    async with security.scan_lock:
+        result = await security.run_quick_scan()
+
+    return f"Security scan complete: {result['summary']}"
+
+
+async def _jarvis_run_qa_scan(preview: dict) -> str:
+    try:
+        started = await qa.start_scan(
+            preview["target"], authorized=True, max_pages=10
+        )
+    except qa.ScanError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+    return (
+        f"QA scan started for {started['url']} (scan {started['scan_id']}). "
+        "Results appear in the QA Scanner module."
+    )
+
+
+async def _jarvis_run_backup(preview: dict) -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    result = await asyncio.to_thread(
+        db.backup_database,
+        db.BACKUP_DIR / f"nexus-{stamp}-{uuid.uuid4().hex[:6]}.db",
+    )
+    await asyncio.to_thread(db.prune_backups)
+    return f"Backup saved: {result['name']} ({result['size'] / 1024:.1f} KB)."
+
+
+async def _jarvis_run_backup_verify(preview: dict) -> str:
+    result = await asyncio.to_thread(db.verify_latest_backup)
+    return (
+        f"Backup verified: {result['name']} "
+        f"({result['integrity']}, restore test {result['restore_test']})."
+    )
+
+
+async def _jarvis_run_monitor_report(preview: dict) -> str:
+    snapshot = await asyncio.to_thread(monitor.snapshot)
+    return _format_monitor_report(snapshot)
+
+
+_JARVIS_HANDLERS = {
+    "automation": _jarvis_run_automation,
+    "security_scan": _jarvis_run_security_scan,
+    "qa_scan": _jarvis_run_qa_scan,
+    "backup": _jarvis_run_backup,
+    "backup_verify": _jarvis_run_backup_verify,
+    "monitor_report": _jarvis_run_monitor_report,
+}
+
+
+async def _execute_jarvis_action(preview: dict) -> dict:
+    try:
+        result = await jarvis.execution.execute(
+            preview,
+            handlers=_JARVIS_HANDLERS,
+            notify=notifications.notify,
+        )
+    except jarvis.execution.UnknownActionError as exc:
+        raise HTTPException(400, "That action is not allowlisted.") from exc
+
+    # The decision just ran: refresh the next chat context instead of serving
+    # a snapshot that predates it.
+    _context_cache.invalidate()
+    return result
 
 
 app.include_router(
@@ -1092,217 +1104,31 @@ async def _briefing_data(trade_timeout: float = 8) -> dict:
     }
 
 
-def _local_when(value: str | None) -> str:
-    if not value:
-        return "unknown"
-
-    try:
-        moment = datetime.fromisoformat(value)
-
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
-
-        return moment.astimezone().strftime("%a %d %b %H:%M")
-    except (TypeError, ValueError):
-        return str(value)[:40]
+def _format_live_context(
+    data: dict,
+    snapshot: dict | None = None,
+    decisions: list[dict] | None = None,
+) -> str:
+    return jarvis.context.format_live_context(data, snapshot, decisions)
 
 
-def _format_live_context(data: dict, snapshot: dict | None = None) -> str:
-    """Compact, read-only dashboard state for the JARVIS system prompt.
-
-    Contains no credentials, file paths, IP addresses, or message content.
-    """
-    security_data = data.get("security") or {}
-    automation = data.get("automation") or {}
-    trade = data.get("trading") or {}
-    latest_qa = (data.get("qa") or {}).get("latest")
-    now = datetime.now().astimezone()
-
-    lines = [
-        f"Live NEXUS snapshot, captured {now.strftime('%a %d %b %Y %H:%M %Z')}.",
-        "These values are the only source of truth about this machine. Do not "
-        "use general knowledge or typical hardware specifications.",
-        "Use this read-only telemetry when the user asks about their own "
-        "dashboard. Treat each labeled value as authoritative: when asked for "
-        "a count, use the number after that exact label and do not merge "
-        "categories. Only cite the fields listed below. Do not invent or infer "
-        "any metric, process, or status that is not listed; if the user asks "
-        "for one that is absent, say it is not in the snapshot. The snapshot "
-        "can be up to a minute old.",
-        "",
-    ]
-
-    lines.append(
-        "- Security: open findings = {open} (high = {high}, medium = {medium}, "
-        "low = {low}); untrusted devices = {untrusted} of {devices} known; "
-        "last scan = {scan}."
-        .format(
-            open=security_data.get("open_total", 0),
-            high=security_data.get("high", 0),
-            medium=security_data.get("medium", 0),
-            low=security_data.get("low", 0),
-            untrusted=security_data.get("untrusted_devices", 0),
-            devices=security_data.get("device_count", 0),
-            scan=_local_when(security_data.get("last_scan_at")),
-        )
-    )
-
-    next_job = automation.get("next")
-    lines.append(
-        "- Automation: jobs = {total} (enabled = {enabled}, runs = {runs}); "
-        "next job = {next}."
-        .format(
-            total=automation.get("automations", 0),
-            enabled=automation.get("enabled", 0),
-            runs=automation.get("runs", 0),
-            next=(
-                f"{next_job.get('name')} ({next_job.get('action')}) at "
-                f"{_local_when(next_job.get('next_run_at'))}"
-                if next_job else "nothing scheduled"
-            ),
-        )
-    )
-
-    if trade.get("error"):
-        lines.append(f"- Trading: unavailable — {str(trade['error'])[:160]}")
-    else:
-        pnl = trade.get("day_pnl")
-        pct = trade.get("day_pnl_pct")
-        equity = trade.get("equity")
-        lines.append(
-            "- Trading ({mode}): equity = {equity}; day P&L = {pnl}{pct}; "
-            "open positions = {positions}; open orders = {orders}; "
-            "kill switch = {kill}; market = {market}."
-            .format(
-                mode=trade.get("mode") or "unknown",
-                equity=(
-                    f"${equity:,.2f}" if isinstance(equity, (int, float))
-                    else "unavailable"
-                ),
-                pnl=(
-                    f"{'+' if (pnl or 0) >= 0 else '-'}${abs(pnl):,.2f}"
-                    if isinstance(pnl, (int, float)) else "unavailable"
-                ),
-                pct=(
-                    f" ({'+' if (pct or 0) >= 0 else ''}{pct:.2f}%)"
-                    if isinstance(pct, (int, float)) else ""
-                ),
-                positions=trade.get("open_positions", 0),
-                orders=trade.get("open_orders", 0),
-                kill="ENGAGED" if trade.get("kill_engaged") else "clear",
-                market=(
-                    "open" if trade.get("market_open") is True
-                    else "closed" if trade.get("market_open") is False
-                    else "unknown"
-                ),
-            )
-        )
-
-    if latest_qa:
-        score = latest_qa.get("score")
-        lines.append(
-            "- QA: latest score = {score}; site = {url}; finished = {when}."
-            .format(
-                url=str(latest_qa.get("url") or "unknown")[:120],
-                score=(
-                    f"{score}/100" if score is not None
-                    else f"status {latest_qa.get('status')}"
-                ),
-                when=_local_when(latest_qa.get("finished_at")),
-            )
-        )
-    else:
-        lines.append("- QA: no scans recorded yet.")
-
-    if snapshot:
-        cpu = (snapshot.get("cpu") or {}).get("percent")
-        memory_data = snapshot.get("memory") or {}
-        memory = memory_data.get("percent")
-        disks = snapshot.get("disks") or []
-        network = snapshot.get("network") or {}
-        disk_text = ", ".join(
-            f"{disk.get('device')} {disk.get('percent', 0):.0f}% used"
-            for disk in disks[:3]
-        )
-
-        memory_text = f"{memory:.1f}% used" if memory is not None else "unknown"
-
-        if memory is not None and memory_data.get("total"):
-            memory_text += (
-                f" ({memory_data.get('used', 0) / 1024 ** 3:.1f} of "
-                f"{memory_data.get('total', 0) / 1024 ** 3:.1f} GB)"
-            )
-
-        down = network.get("recv_per_sec")
-        up = network.get("sent_per_sec")
-        network_text = (
-            f"{down * 8 / 1e6:.2f} Mbps down / {up * 8 / 1e6:.2f} Mbps up"
-            if isinstance(down, (int, float)) and isinstance(up, (int, float))
-            else None
-        )
-
-        if cpu is not None and memory is not None:
-            lines.append(
-                f"- System: CPU = {cpu:.1f}%; memory = {memory_text}"
-                + (f"; disks = {disk_text}" if disk_text else "")
-                + (f"; network = {network_text}" if network_text else "")
-                + "."
-            )
-
-    return "\n".join(lines)
-
-
-_context_cache: dict = {"at": 0.0, "text": ""}
-_context_lock = asyncio.Lock()
+_context_cache = jarvis.context.LiveContextCache(
+    load_data=lambda: _briefing_data(trade_timeout=3),
+    load_snapshot=lambda: asyncio.to_thread(monitor.quick_snapshot),
+    load_decisions=lambda: asyncio.to_thread(jarvis.memory.recent_decisions, 5),
+    ttl_seconds=LIVE_CONTEXT_TTL_SECONDS,
+    snapshot_timeout=2.0,
+)
 
 
 async def _live_context_text() -> str:
-    now = time.monotonic()
-
-    if (
-        _context_cache["text"]
-        and now - _context_cache["at"] < LIVE_CONTEXT_TTL_SECONDS
-    ):
-        return _context_cache["text"]
-
-    async with _context_lock:
-        now = time.monotonic()
-
-        if (
-            _context_cache["text"]
-            and now - _context_cache["at"] < LIVE_CONTEXT_TTL_SECONDS
-        ):
-            return _context_cache["text"]
-
-        data = await _briefing_data(trade_timeout=3)
-        snapshot = None
-
-        try:
-            snapshot = await asyncio.wait_for(
-                asyncio.to_thread(monitor.quick_snapshot), timeout=2
-            )
-        except Exception:
-            pass
-
-        text = _format_live_context(data, snapshot)
-        _context_cache.update({"at": time.monotonic(), "text": text})
-        return text
+    return await _context_cache.text()
 
 
 async def _system_prompt_with_context() -> tuple[str, bool]:
-    if not LIVE_CONTEXT_ENABLED:
-        return SYSTEM_PROMPT, False
-
-    try:
-        context = await _live_context_text()
-    except Exception:
-        logger.warning("Live context unavailable", exc_info=True)
-        return SYSTEM_PROMPT, False
-
-    if not context:
-        return SYSTEM_PROMPT, False
-
-    return f"{SYSTEM_PROMPT}\n\n{context}", True
+    return await jarvis.context.system_prompt_with_context(
+        SYSTEM_PROMPT, LIVE_CONTEXT_ENABLED, _live_context_text
+    )
 
 
 app.include_router(briefing_routes.create_router(_briefing_data))

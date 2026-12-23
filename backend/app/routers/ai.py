@@ -1,13 +1,15 @@
 """AI provider status, live probe, and JARVIS chat routes."""
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .. import db, jarvis_actions, providers
+from .. import db, providers
+from ..jarvis import actions as jarvis_actions
 
 
 class ChatRequest(BaseModel):
@@ -79,6 +81,7 @@ def create_router(
 
     @router.post("/api/ai/chat")
     async def ai_chat(request: ChatRequest):
+        started = time.perf_counter()
         message = request.message.strip()
 
         if not message:
@@ -111,7 +114,9 @@ def create_router(
             db.get_recent_messages, conversation_id, history_limit
         )
 
+        context_started = time.perf_counter()
         system_prompt, context_used = await system_prompt_with_context()
+        context_ms = round((time.perf_counter() - context_started) * 1000, 1)
         action_result = None
 
         if request.action:
@@ -149,6 +154,8 @@ def create_router(
                 },
             )
 
+        reply_started = time.perf_counter()
+
         try:
             reply, model, used_provider, notice = await reply_with_fallback(
                 request.provider, conversation
@@ -183,6 +190,8 @@ def create_router(
                 detail=f"{used_provider} returned an empty response."
             )
 
+        reply_ms = round((time.perf_counter() - reply_started) * 1000, 1)
+
         await asyncio.to_thread(
             db.add_exchange,
             conversation_id,
@@ -209,6 +218,11 @@ def create_router(
             "conversation_id": conversation_id,
             "action_result": action_result,
             "suggested_actions": suggested,
+            "timings_ms": {
+                "context": context_ms,
+                "reply": reply_ms,
+                "total": round((time.perf_counter() - started) * 1000, 1),
+            },
         }
 
     return router
