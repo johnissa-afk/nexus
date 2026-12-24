@@ -3,4 +3,4 @@
 import os
 
 APP_NAME = os.getenv("APP_NAME", "NEXUS")
-APP_VERSION = "0.13.3"
+APP_VERSION = "0.13.4"

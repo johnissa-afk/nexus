@@ -3,7 +3,7 @@
 All notable changes to NEXUS are recorded here. Versions match
 `backend/app/meta.py` and `frontend/package.json`.
 
-## [0.13.3] - 2026-12-23
+## [0.13.4] - 2026-12-23
 
 ### Added
 
@@ -35,6 +35,8 @@ All notable changes to NEXUS are recorded here. Versions match
 
 - WebAuthn login now uses the same failure throttling as password login.
 - System Monitor process CPU sampling uses a single attribute pass.
+- Release packaging resolves the staging root from enumerated files, so CI temp
+  paths using 8.3 short names no longer produce malformed archive entry names.
 
 ## [0.12.0]
 

@@ -8,7 +8,7 @@
 #   agree, and BUILD-INFO.json is valid JSON.
 #
 # Usage:
-#   .\scripts\verify-release.ps1 -ZipPath .\release\NEXUS-v0.13.0.zip
+#   .\scripts\verify-release.ps1 -ZipPath .\release\NEXUS-v0.13.4.zip
 
 [CmdletBinding()]
 param(
