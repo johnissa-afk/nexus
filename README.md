@@ -335,7 +335,8 @@ worktree is clean. `verify-release.ps1` checks the checksum, required files,
 forbidden files, fixed timestamps, and version consistency across
 `BUILD-INFO.json`, `package.json`, `meta.py`, and `CHANGELOG.md`. The
 `.github/workflows/release.yml` workflow runs the test suites, builds the archive
-twice on a `v*` tag, verifies both, compares hashes, and uploads the artifact.
+twice on a `v*` tag, verifies both, compares hashes, uploads the artifact, and
+publishes a GitHub Release with the zip and checksum attached.
 
 ## Key endpoints
 

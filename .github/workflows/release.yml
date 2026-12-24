@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   release:
@@ -79,3 +79,14 @@ jobs:
             ${{ runner.temp }}/release-a/NEXUS.zip
             ${{ runner.temp }}/release-a/*.sha256
           if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3.1.0
+        with:
+          name: NEXUS ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/release-a/NEXUS-v*.zip
+            ${{ runner.temp }}/release-a/NEXUS-v*.zip.sha256
