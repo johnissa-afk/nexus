@@ -201,14 +201,32 @@ try {
         throw "The frontend build produced no assets."
     }
 
-    $files = @(Get-ChildItem $stage -Recurse -File)
+    # Get-ChildItem can return long-form FullName values even when $env:TEMP
+    # holds an 8.3 short name (for example C:\Users\RUNNER~1 on CI). Anchor the
+    # relative paths on an enumerated file's Directory.FullName so the prefix
+    # length always matches the paths being sliced.
+    $infoFile = Get-ChildItem -LiteralPath $stage -File |
+        Where-Object { $_.Name -eq "BUILD-INFO.json" } |
+        Select-Object -First 1
+    if (-not $infoFile) {
+        throw "BUILD-INFO.json was not staged."
+    }
+    $stageCanonical = $infoFile.Directory.FullName.TrimEnd("\")
+
+    $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File)
     $relativePaths = [string[]]@($files | ForEach-Object {
-        $_.FullName.Substring($stage.Length + 1).Replace("\", "/")
+        $full = $_.FullName
+        if ($full.Length -le $stageCanonical.Length -or
+            -not $full.StartsWith($stageCanonical, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $full[$stageCanonical.Length] -ne "\") {
+            throw "Staged file is outside the staging directory: $full"
+        }
+        $full.Substring($stageCanonical.Length + 1).Replace("\", "/")
     })
     [Array]::Sort($relativePaths, [System.StringComparer]::Ordinal)
     $filesByRelative = @{}
     foreach ($file in $files) {
-        $relative = $file.FullName.Substring($stage.Length + 1).Replace("\", "/")
+        $relative = $file.FullName.Substring($stageCanonical.Length + 1).Replace("\", "/")
         # Deterministic timestamps make the extracted tree and the zip byte-stable.
         $file.LastWriteTimeUtc = $stamp.UtcDateTime
         $filesByRelative[$relative] = $file

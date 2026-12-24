@@ -61,33 +61,6 @@ jobs:
         run: |
           $a = Get-ChildItem "${{ runner.temp }}\release-a\NEXUS-v*.zip"
           $b = Get-ChildItem "${{ runner.temp }}\release-b\NEXUS-v*.zip"
-          Write-Host "=== RELEASE A: BUILD-INFO ENTRIES ==="
-          $zip = [System.IO.Compression.ZipFile]::OpenRead($a.FullName)
-          try {
-            $zip.Entries | Where-Object {
-                $_.FullName -like "*BUILD-INFO*"
-            } | ForEach-Object {
-                Write-Host "ENTRY: [$($_.FullName)]"
-            }
-            Write-Host "TOTAL ENTRIES: $($zip.Entries.Count)"
-          }
-          finally {
-            $zip.Dispose()
-          }
-
-          Write-Host "=== RELEASE B: BUILD-INFO ENTRIES ==="
-          $zip = [System.IO.Compression.ZipFile]::OpenRead($b.FullName)
-          try {
-            $zip.Entries | Where-Object {
-                $_.FullName -like "*BUILD-INFO*"
-            } | ForEach-Object {
-                Write-Host "ENTRY: [$($_.FullName)]"
-            }
-            Write-Host "TOTAL ENTRIES: $($zip.Entries.Count)"
-          }
-          finally {
-            $zip.Dispose()
-          }
           if (-not $a -or -not $b) { throw "Release archive was not produced." }
           .\scripts\verify-release.ps1 -ZipPath $a.FullName
           .\scripts\verify-release.ps1 -ZipPath $b.FullName
